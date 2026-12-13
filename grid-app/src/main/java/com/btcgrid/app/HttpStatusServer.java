@@ -323,7 +323,9 @@ public class HttpStatusServer implements AutoCloseable {
                 if (body == null) throw new IllegalArgumentException("请输入最低价和最高价");
                 range = store.save(new RebalancePriceRangeStore.Range(
                         new java.math.BigDecimal(body.path("lowPrice").asText("")),
-                        new java.math.BigDecimal(body.path("highPrice").asText(""))));
+                        new java.math.BigDecimal(body.path("highPrice").asText("")),
+                        body.has("curve") ? RebalancePriceRangeStore.Curve.parse(body.path("curve").asText(""))
+                                : store.load().curve()));
             } else {
                 exchange.getResponseHeaders().set("Allow", "GET, POST");
                 exchange.sendResponseHeaders(405, -1); exchange.close(); return;
@@ -905,11 +907,12 @@ public class HttpStatusServer implements AutoCloseable {
                     </div>
                     <h3>波段高低价</h3>
                     <div class="grid" id="rebalancePriceRangeForm">
-                      <label>波段最低价（USDT）<input id="rebalanceRangeLow" type="number" min="0.01" step="0.1" value="60000"><small>对应100% BTC</small></label>
+                      <label>理论仓位曲线<select id="rebalanceRangeCurve"><option value="LINEAR">线性</option><option value="SMOOTHSTEP">S 形</option></select></label>
+                      <label>波段最低价（USDT）<input id="rebalanceRangeLow" type="number" min="0" step="any" value="60000"><small>对应100% BTC</small></label>
                       <label>波段最高价（USDT）<input id="rebalanceRangeHigh" type="number" min="0.01" step="0.1" value="200000"><small>对应0% BTC</small></label>
                     </div>
-                    <p><button id="saveRebalancePriceRangeButton" class="start" onclick="saveRebalancePriceRange()">保存波段高低价</button> <span id="rebalancePriceRangeNotice" class="muted">-</span></p>
-                    <p class="muted">理论占比按当前价格在高低点之间线性计算。当前 Cycle 的执行目标单独显示。</p>
+                    <p><button type="button" id="smoothRangePreset" onclick="previewSmoothRange()">预览 0～15 万 S 形</button> <button id="saveRebalancePriceRangeButton" class="start" onclick="saveRebalancePriceRange()">保存理论配置</button> <span id="rebalancePriceRangeNotice" class="muted">-</span></p>
+                    <p class="muted">S 形在区间中部调仓更快，两端更缓。保存仅更新理论占比，不改变执行目标或下单。</p>
                     <p>
                       <button id="saveRebalanceButton" class="start" onclick="saveRebalanceConfig()">保存再平衡配置</button>
                       <button id="startRebalanceButton" class="start" onclick="postRebalance('/api/rebalance-start')">启动再平衡</button>
@@ -1234,28 +1237,38 @@ public class HttpStatusServer implements AutoCloseable {
                       priceRangeNoticeSource = source;
                       setText('rebalancePriceRangeNotice', message);
                     }
-                    function theoreticalRatio(price, low, high) {
-                      if (![price, low, high].every(Number.isFinite) || price <= 0 || low <= 0 || high <= low) return null;
-                      return Math.max(0, Math.min(1, (high - price) / (high - low)));
+                    function previewSmoothRange() {
+                      document.getElementById('rebalanceRangeLow').value = '0';
+                      document.getElementById('rebalanceRangeHigh').value = '150000';
+                      const curve = document.getElementById('rebalanceRangeCurve');
+                      curve.value = 'SMOOTHSTEP';
+                      curve.dispatchEvent(new Event('input', {bubbles:true}));
+                    }
+                    function theoreticalRatio(price, low, high, curve = 'LINEAR') {
+                      if (![price, low, high].every(Number.isFinite) || price <= 0 || low < 0 || high <= low) return null;
+                      const t = Math.max(0, Math.min(1, (high - price) / (high - low)));
+                      if (curve === 'SMOOTHSTEP') return t * t * (3 - 2 * t);
+                      return curve === 'LINEAR' ? t : null;
                     }
                     function renderPriceRange() {
                       const price = Number(priceRangeState && priceRangeState.lastPrice);
                       const config = priceRangeConfig;
-                      setText('rebalancePriceRange', config ? `${formatNumber(config.lowPrice)} — ${formatNumber(config.highPrice)}` : '-');
-                      const ratio = config ? theoreticalRatio(price, Number(config.lowPrice), Number(config.highPrice)) : null;
+                      setText('rebalancePriceRange', config ? `${formatNumber(config.lowPrice)} — ${formatNumber(config.highPrice)} · ${config.curve === 'SMOOTHSTEP' ? 'S 形' : '线性'}` : '-');
+                      const ratio = config ? theoreticalRatio(price, Number(config.lowPrice), Number(config.highPrice), config.curve) : null;
                       setText('rebalanceTheoryRatio', ratio == null ? '-' : formatPercent(ratio));
                       setText('rebalanceCycleTheoryRatio', ratio == null ? '-' : formatPercent(ratio));
                       if (priceRangeDirty && priceRangeNoticeSource !== 'save-error') {
-                        const low = Number(document.getElementById('rebalanceRangeLow').value);
+                        const low = document.getElementById('rebalanceRangeLow').valueAsNumber;
                         const high = Number(document.getElementById('rebalanceRangeHigh').value);
-                        const preview = theoreticalRatio(price, low, high);
-                        setPriceRangeNotice(low > 0 && high > low
-                          ? `未保存${preview == null ? '' : '；修改后理论占比 ' + formatPercent(preview)}` : '最高价必须大于最低价，且最低价大于0');
+                        const preview = theoreticalRatio(price, low, high, document.getElementById('rebalanceRangeCurve').value);
+                        setPriceRangeNotice(low >= 0 && high > low
+                          ? `未保存${preview == null ? '' : '；修改后理论占比 ' + formatPercent(preview)}` : '最高价必须大于最低价，且最低价不能为负');
                       }
                     }
                     function applyPriceRange(config) {
                       priceRangeConfig = config;
                       if (!priceRangeDirty && !document.getElementById('rebalancePriceRangeForm').contains(document.activeElement)) {
+                        document.getElementById('rebalanceRangeCurve').value = config.curve || 'LINEAR';
                         document.getElementById('rebalanceRangeLow').value = config.lowPrice;
                         document.getElementById('rebalanceRangeHigh').value = config.highPrice;
                       }
@@ -1299,19 +1312,21 @@ public class HttpStatusServer implements AutoCloseable {
                     async function saveRebalancePriceRange() {
                       const low = document.getElementById('rebalanceRangeLow').value.trim();
                       const high = document.getElementById('rebalanceRangeHigh').value.trim();
-                      if (!Number.isFinite(Number(low)) || !Number.isFinite(Number(high)) || Number(low) <= 0 || Number(high) <= Number(low)) {
-                        setPriceRangeNotice('最高价必须大于最低价，且最低价大于0', 'save-error'); return;
+                      const curve = document.getElementById('rebalanceRangeCurve').value;
+                      if (!low || !high || !Number.isFinite(Number(low)) || !Number.isFinite(Number(high)) || Number(low) < 0 || Number(high) <= Number(low)) {
+                        setPriceRangeNotice('最高价必须大于最低价，且最低价不能为负', 'save-error'); return;
                       }
                       const request = ++priceRangeRequest;
-                      const controls = ['rebalanceRangeLow', 'rebalanceRangeHigh', 'saveRebalancePriceRangeButton'].map(id => document.getElementById(id));
+                      const controls = ['rebalanceRangeLow', 'rebalanceRangeHigh', 'rebalanceRangeCurve', 'smoothRangePreset', 'saveRebalancePriceRangeButton'].map(id => document.getElementById(id));
                       controls.forEach(input => input.disabled = true);
                       try {
-                        const result = await fetchApiJson('/api/rebalance-price-range', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({lowPrice:low, highPrice:high})});
+                        const result = await fetchApiJson('/api/rebalance-price-range', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({lowPrice:low, highPrice:high, curve})});
                         if (!result.ok) throw new Error(result.message || '价格配置保存失败');
                         priceRangeRequest++; priceRangeDirty = false; applyPriceRange(result.config);
                         document.getElementById('rebalanceRangeLow').value = result.config.lowPrice;
                         document.getElementById('rebalanceRangeHigh').value = result.config.highPrice;
-                        setPriceRangeNotice('已保存');
+                        document.getElementById('rebalanceRangeCurve').value = result.config.curve || 'LINEAR';
+                        setPriceRangeNotice('已保存理论配置，执行目标不变');
                       } catch (error) { setPriceRangeNotice(error.message || '价格配置保存失败', 'save-error'); }
                       finally { controls.forEach(input => input.disabled = false); }
                     }
