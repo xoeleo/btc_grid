@@ -49,7 +49,7 @@ def target_trade(value,cash,q,mark,execution,fee,target,allow_long=False):
  return math.copysign(quantize(abs(delta)),delta)
 
 
-def simulate(bars,funding,cfg=Config(),name='case'):
+def simulate(bars,funding,cfg=Config(),name='case',*,price_bands=None):
  a=bars.to_numpy(dtype=float);col={c:i for i,c in enumerate(bars.columns)}
  tscol=col['timestamp_ms'];phasecols={k:[col[x+'_'+k] for x in ['linear','spot','mark']] for k in ['open','low','high','close']}
  dt=int(a[1,tscol]-a[0,tscol]);assert dt in [60000,300000,3600000]
@@ -65,12 +65,19 @@ def simulate(bars,funding,cfg=Config(),name='case'):
  if cfg.target_mode=='price_band':
   assert cfg.lower_price>0 and cfg.upper_price>cfg.lower_price
   assert cfg.threshold>=0
+ lower_price,upper_price=cfg.lower_price,cfg.upper_price
+ if price_bands is not None:
+  if cfg.target_mode!='price_band' or int(a[0,tscol]) not in price_bands:
+   raise ValueError('A price-band schedule must cover the first decision')
+  for ts,(lower,upper) in price_bands.items():
+   if not (a[0,tscol]<=ts<=a[-1,tscol] and ts%dt==0
+           and math.isfinite(lower) and math.isfinite(upper) and lower<upper):
+    raise ValueError(f'Invalid scheduled price band at {ts}')
 
  def target(s):
   if cfg.target_mode=='fixed':return cfg.fixed_target
   if cfg.target_mode=='price_band':
-   # Fixed dollar anchors: future highs do not move this mapping.
-   return price_band_target(s,cfg.lower_price,cfg.upper_price)
+   return price_band_target(s,lower_price,upper_price)
   reference=max(ath,s) if cfg.target_mode=='rolling_ath' else cfg.initial_ath
   return max(0.,min(1.,(2*reference-s)/(1.5*reference)))
  def ath_reference_value(s):
@@ -240,6 +247,8 @@ def simulate(bars,funding,cfg=Config(),name='case'):
  for i,row in enumerate(a):
   phase_index=0
   ts=int(row[tscol]);lasttick=ts;p,s,m=(float(row[j]) for j in phasecols['open'])
+  if price_bands is not None and ts in price_bands:
+   lower_price,upper_price=price_bands[ts]
   if ts in rates and i>0:
    rate=rates[ts] if cfg.funding_enabled else 0.;payment=-q*m*rate
    cash+=payment;fundnet+=payment;settlements.append(dict(timestamp_ms=ts,kind='funding',q=q,mark=m,rate=rate,payment=payment,cash=cash,basis=basis))

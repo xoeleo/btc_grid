@@ -1,0 +1,8 @@
+classes/
+*.jar
+*.b64
+production_snapshot.json
+data/
+*.log
+*_olhc/
+*_ohlc/

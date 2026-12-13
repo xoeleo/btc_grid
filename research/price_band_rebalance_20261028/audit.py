@@ -26,12 +26,11 @@ def _close(actual, expected, label, absolute=1e-5):
     assert abs(actual - expected) <= tolerance, (label, actual, expected, tolerance)
 
 
-def _target(cfg, spot):
+def _target(cfg, spot, bounds=None):
     mode = cfg.get("target_mode", "fixed")
     if mode == "price_band":
-        lower = float(cfg["lower_price"])
-        upper = float(cfg["upper_price"])
-        assert lower < upper and lower > 0.0
+        lower, upper = bounds if bounds is not None else (float(cfg["lower_price"]), float(cfg["upper_price"]))
+        assert lower < upper
         return max(0.0, min(1.0, (upper - float(spot)) / (upper - lower)))
     if mode == "fixed":
         return float(cfg["fixed_target"])
@@ -51,7 +50,7 @@ def _lot_multiple(quantity):
     assert abs(units - round(units)) <= 1e-7, ("quantity is not a .001 lot", quantity)
 
 
-def _replay_trade(state, trade, cfg, index):
+def _replay_trade(state, trade, cfg, index, bounds=None):
     q, cash, basis, realized, funding, interest, fees, spot_qty = state
     _close(trade["pre_q"], q, "trade pre_q")
     _close(trade["pre_cash"], cash, "trade pre_cash")
@@ -85,7 +84,7 @@ def _replay_trade(state, trade, cfg, index):
     pre_equity = spot_qty * spot + cash + q * mark
     assert pre_equity > 0.0
     pre_weight = (spot_qty * spot + q * mark) / pre_equity
-    target = _target(cfg, spot)
+    target = _target(cfg, spot, bounds)
     if cfg.get("target_mode") == "price_band":
         _close(trade["target_weight"], target, "price-band trade target", absolute=1e-9)
     if cfg.get("mode") == "direct" and kind == "rebalance":
@@ -130,7 +129,7 @@ def _replay_trade(state, trade, cfg, index):
     return q, cash, basis, realized, funding, interest, fees, spot_qty
 
 
-def audit(result, trades, settlements, daily):
+def audit(result, trades, settlements, daily, *, bounds_at=None):
     """Replay exported accounting and execution rows and return audit evidence.
 
     The function intentionally accepts the same four arguments as the older
@@ -138,13 +137,13 @@ def audit(result, trades, settlements, daily):
     correctness and are therefore not trusted here.
     """
     cfg = result["config"]
-    if cfg.get("target_mode") == "price_band":
+    if cfg.get("target_mode") == "price_band" and bounds_at is None:
         # The new study has one fixed, auditable mapping.  A changed range is
         # a different experiment and must not silently pass this audit.
         _close(cfg["lower_price"], 60_000.0, "price-band lower anchor", absolute=1e-9)
         _close(cfg["upper_price"], 200_000.0, "price-band upper anchor", absolute=1e-9)
-        assert any(abs(float(cfg.get("threshold", -1.0)) - value) <= 1e-12 for value in (0.05, 0.01)), (
-            "price-band threshold must be the audited 5-point or 1-point case", cfg.get("threshold")
+        assert any(abs(float(cfg.get("threshold", -1.0)) - value) <= 1e-12 for value in (0.05, 0.02, 0.01, 0.005)), (
+            "invalid audited price-band threshold", cfg.get("threshold")
         )
         _close(_target(cfg, 60_000.0), 1.0, "price-band lower clamp", absolute=1e-12)
         _close(_target(cfg, 200_000.0), 0.0, "price-band upper clamp", absolute=1e-12)
@@ -229,7 +228,8 @@ def audit(result, trades, settlements, daily):
                     execution_id = str(row[key])
                     assert execution_id not in seen_execution_ids, ("duplicate execution id", execution_id)
                     seen_execution_ids.add(execution_id)
-            state = _replay_trade(state, row, cfg, sequence)
+            bounds = bounds_at(timestamp) if bounds_at is not None else None
+            state = _replay_trade(state, row, cfg, sequence, bounds)
             q, cash, basis, realized, funding, interest, fees, spot_qty = state
             continue
 
@@ -248,7 +248,8 @@ def audit(result, trades, settlements, daily):
         _close(row["realized"], realized, "daily realized")
         _close(row["weight"], (spot_qty * spot + q * mark) / equity, "daily weight")
         if cfg.get("target_mode") == "price_band":
-            _close(row["target_weight"], _target(cfg, spot), "daily price-band target", absolute=1e-9)
+            bounds = bounds_at(timestamp - 1) if bounds_at is not None else None
+            _close(row["target_weight"], _target(cfg, spot, bounds), "daily price-band target", absolute=1e-9)
         _close(row["cash"], cash, "daily cash")
         _close(row["basis"], basis, "daily basis")
         _close(cash + basis, realized + funding - interest, "daily PnL identity")
@@ -268,7 +269,8 @@ def audit(result, trades, settlements, daily):
     _close(result["final_weight"], (spot_qty * float(last["spot"]) + q * float(last["mark"])) / final_equity,
            "result final weight")
     if cfg.get("target_mode") == "price_band":
-        _close(result["final_target"], _target(cfg, last["spot"]), "result final target", absolute=1e-9)
+        bounds = bounds_at(int(last["timestamp_ms"]) - 1) if bounds_at is not None else None
+        _close(result["final_target"], _target(cfg, last["spot"], bounds), "result final target", absolute=1e-9)
 
     # The strategy's economic decomposition must close against the fixed
     # initial capital.  ``spot_pnl`` is supplied by the engine because the

@@ -21,7 +21,7 @@ def rows(path):
         return []
 
 
-def policy_check(result, trades, settlements, bars, funding):
+def policy_check(result, trades, settlements, bars, funding, *, bounds=None):
     cfg = result['config']
     ts = bars.timestamp_ms.to_numpy(dtype=np.int64)
     spot = bars.spot_open.to_numpy()
@@ -51,7 +51,8 @@ def policy_check(result, trades, settlements, bars, funding):
         cash += np.r_[0., np.cumsum(payments)][np.searchsorted(st, ts, side='right')]
     equity = sq*spot + cash + q*mark
     assert np.all(equity > 0)
-    target = np.clip((cfg['upper_price']-spot)/(cfg['upper_price']-cfg['lower_price']), 0, 1)
+    lower, upper = bounds if bounds is not None else (cfg['lower_price'], cfg['upper_price'])
+    target = np.clip((upper-spot)/(upper-lower), 0, 1)
     weight = (sq*spot + q*mark)/equity
     gap = target*equity - sq*spot - q*mark
     execution = linear * np.where(gap > 0, 1+cfg['slip'], 1-cfg['slip'])

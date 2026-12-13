@@ -1,0 +1,15 @@
+START two_year_0p5pp 1051200
+START year1_0p5ppSTART  525600year2_0p5pp 
+525600
+DONE year1_0p5pp equity 951149.33 CAGR 90.314 DD 23.924 rebalances 4668 seconds 19.2
+START two_year_0p5pp_fee2 1051200
+DONE year2_0p5pp equity 408714.01 CAGR -18.268 DD 43.219 rebalances 1863 seconds 21.9
+START two_year_0p5pp_borrow5 1051200
+DONE two_year_0p5pp equity 781598.52 CAGR 25.047 DD 43.397 rebalances 6746 seconds 41.9
+START two_year_0p5pp_borrow10 1051200
+DONE two_year_0p5pp_fee2 equity 773018.34 CAGR 24.358 DD 43.674 rebalances 6814 seconds 38.9
+START two_year_0p5pp_allow_long 1051200
+DONE two_year_0p5pp_borrow5 equity 781200.67 CAGR 25.015 DD 43.38 rebalances 6739 seconds 42.7
+DONE two_year_0p5pp_borrow10 equity 780669.99 CAGR 24.973 DD 43.407 rebalances 6752 seconds 42.1
+DONE two_year_0p5pp_allow_long equity 799866.05 CAGR 26.501 DD 43.499 rebalances 7631 seconds 39.5
+ADDED 7; TOTAL 29 SCENARIOS. BASELINE 1pp/2pp/5pp OUTPUTS PRESERVED.

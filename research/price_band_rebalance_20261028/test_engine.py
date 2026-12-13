@@ -111,3 +111,24 @@ def test_hold_without_any_trade_or_settlement_audits_cleanly():
  r,t,se,da,_,_=simulate(bars([100000.,110000.]),funding(),direct_cfg(mode='spot'),'hold_empty')
  assert not t and not se
  assert audit(r,t,se,da)['passed']
+
+
+def test_scheduled_band_switches_at_month_open_without_changing_prior_close():
+ from audit import audit
+ close_of_month=1727740800000
+ b=bars([60000.,60000.,60000.])
+ b['timestamp_ms']=[close_of_month-60000,close_of_month,close_of_month+60000]
+ old_band=(60000.,200000.)
+ new_band=(0.,120000.)
+ schedule={close_of_month-60000:old_band,close_of_month:new_band}
+ result,trades,settlements,daily,_,_=simulate(b,funding(),direct_cfg(),price_bands=schedule)
+ assert daily[0]['timestamp_ms']==close_of_month
+ assert daily[0]['target_weight']==1.
+ assert len(trades)==1
+ assert trades[0]['timestamp_ms']==close_of_month
+ assert trades[0]['target_weight']==.5
+ assert result['final_target']==.5
+ assert audit(result,trades,settlements,daily,bounds_at=lambda ts:
+              old_band if ts<close_of_month else new_band)['passed']
+ with pytest.raises(ValueError,match='first decision'):
+  simulate(b,funding(),direct_cfg(),price_bands={close_of_month:new_band})
