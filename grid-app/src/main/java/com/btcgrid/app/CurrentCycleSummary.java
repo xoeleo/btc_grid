@@ -38,6 +38,8 @@ public record CurrentCycleSummary(
         int buyCount24h,
         int sellCount24h,
         int buyCount72h,
-        int sellCount72h
+        int sellCount72h,
+        BigDecimal initialOrderNetQty,
+        BigDecimal originalBaseGridQty
 ) {
 }

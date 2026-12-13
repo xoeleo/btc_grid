@@ -74,6 +74,13 @@ class HttpStatusServerTest {
             );
             assertEquals(200, grid.statusCode());
             assertTrue(grid.body().contains("BTC Grid 控制台"));
+            assertTrue(grid.body().contains("data-field=\"targetPercent\" type=\"number\" min=\"0\" max=\"150\""));
+            assertTrue(grid.body().contains("叠加布林带条件"));
+            assertTrue(grid.body().contains("<option value=\"M15\">15 分钟</option>"));
+            assertTrue(grid.body().contains("1% 清仓</span><strong id=\"rebalanceCycleExitPrice\""));
+            assertTrue(grid.body().contains("const waterExitRate = 1 / 100;"));
+            assertFalse(grid.body().contains("现价严格低于本 Cycle 开单价"));
+            assertFalse(grid.body().contains("rebalanceCycleHalfPrice"));
 
             String rebalanceToken = handoffToken(secret, now, now + 60, "rebalance-direct");
             HttpResponse<String> rebalanceExchange = client.send(
@@ -233,7 +240,8 @@ class HttpStatusServerTest {
             assertTrue(grid.body().contains("id=\"rebalanceCycleExtraReduce\""));
             assertTrue(grid.body().contains("id=\"rebalanceCyclePermanentReduce\""));
             assertTrue(grid.body().contains("固定单格网格理论 / 实际净增"));
-            assertTrue(grid.body().contains("function estimatePlannedCycleQty(cycle)"));
+            assertTrue(grid.body().contains("function estimatePlannedCycleQty(cycle, state, startRule)"));
+            assertTrue(grid.body().contains("cycle.initialOrderNetQty"));
             assertTrue(grid.body().contains("id=\"rebalanceCycleExtraAdd\""));
             assertTrue(grid.body().contains("id=\"rebalanceCycleReleaseReserve\""));
             assertTrue(grid.body().contains("id=\"rebalanceCycleReduceCap\""));
@@ -241,7 +249,8 @@ class HttpStatusServerTest {
             assertTrue(grid.body().contains("id=\"cPRCap\""));
             assertTrue(grid.body().contains("id=\"rebalancePnlFormula\""));
             assertTrue(grid.body().contains("<option value=\"auto_short_cycle\">高位做空 / 低位做多 Cycle</option>"));
-            assertTrue(grid.body().contains("renderRebalanceCycles(rebalanceCycleItems, rebalanceCycles && rebalanceCycles.summary)"));
+            assertTrue(grid.body().contains("loadRebalanceCyclesPage(true)"));
+            assertTrue(grid.body().contains("renderRebalanceCycles(page && page.items ? page.items : [], page && page.summary)"));
             assertTrue(grid.body().contains("<tr class=\"summary-row\">"));
             assertTrue(grid.body().contains("（${cycleCount} 个 Cycle）"));
             assertTrue(grid.body().contains("当前再平衡 Cycle'} 盈亏 = ${pnlFormulaText"));
@@ -258,7 +267,7 @@ class HttpStatusServerTest {
             assertTrue(grid.body().contains("const rebalanceFillsPageCache = new Map()"));
             assertTrue(grid.body().contains("function prefetchNextRebalanceFillsPage"));
             assertTrue(grid.body().contains("async function loadRebalanceFillsPage(force = false)"));
-            assertTrue(grid.body().contains("async function loadRebalanceCyclesPage()"));
+            assertTrue(grid.body().contains("async function loadRebalanceCyclesPage(background = false)"));
             assertTrue(grid.body().contains("loadRebalanceCyclesPage();"));
             assertTrue(grid.body().contains("const gridFillsPageCache = new Map()"));
             assertTrue(grid.body().contains("function prefetchNextGridFillsPage"));
@@ -276,7 +285,7 @@ class HttpStatusServerTest {
             assertTrue(grid.body().contains("function isManualRebalanceFill(fill)"));
             assertTrue(grid.body().contains("manualPositionAdjustment === true"));
             assertTrue(grid.body().contains("达到目标比例时预计 BTC 价格"));
-            assertTrue(grid.body().contains("单边下跌至 100% BTC 比例（情景推演）"));
+            assertTrue(grid.body().contains("单边下跌至 ${formatPercent(target)} BTC 比例（情景推演）"));
             assertTrue(grid.body().contains("function estimateTargetRatioPrice(state, currentPrice, cycle, activeOrders, recentFillItems)"));
             assertTrue(grid.body().contains("function formatTargetRatioEstimate(estimate)"));
             assertTrue(grid.body().contains("projectedNetQty * price / equityAfterFill"));
@@ -284,17 +293,18 @@ class HttpStatusServerTest {
             assertTrue(grid.body().contains("（点击显示）"));
             assertTrue(grid.body().contains("/api/rebalance-funding-fees?limit=${rebalancePageSize}&offset=${rebalanceFundingFeesOffset}"));
             assertTrue(grid.body().contains("data-action=\"${action}\""));
-            assertTrue(grid.body().contains("function simulateInitialFullInventoryPrice"));
+            assertTrue(grid.body().contains("function simulateDownsideRatioPrice"));
+            assertTrue(grid.body().contains("async function fetchApiJson(url, options)"));
             assertTrue(grid.body().contains("baseBuyQty * initialSteps"));
             assertTrue(grid.body().contains("const activeBuy = (activeOrders || []).find"));
-            assertTrue(grid.body().contains("fetch('/api/rebalance-fills?limit=20&offset=0')"));
+            assertTrue(grid.body().contains("fetchApiJson('/api/rebalance-fills?limit=20&offset=0')"));
             assertTrue(grid.body().contains("周期初始口径："));
             assertTrue(grid.body().contains("当前状态口径："));
             assertFalse(grid.body().contains("相对周期初始"));
             assertFalse(grid.body().contains("当前口径会随正常网格净买卖变化"));
             assertFalse(grid.body().contains("预估交易费率"));
             assertTrue(grid.body().contains("let refreshInFlight = false"));
-            assertTrue(grid.body().contains("fetch('/api/active-status')"));
+            assertTrue(grid.body().contains("fetchApiJson('/api/active-status')"));
             assertTrue(grid.body().contains("/api/fills-page?"));
             assertTrue(grid.body().contains("page && page.total"));
             assertFalse(grid.body().contains("fetch('/api/fills')"));

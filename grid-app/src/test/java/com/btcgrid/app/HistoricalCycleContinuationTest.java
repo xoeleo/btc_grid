@@ -68,6 +68,21 @@ class HistoricalCycleContinuationTest {
         assertThrows(IllegalStateException.class,()->s.save(row(55,"BUY","0.03","100","RBAL_BTCUSDT_I_wrong","wrong-new","{}")));
         assertEquals(2,s.currentCycleFills(S).size());
     }
+    @Test void resumedSummaryUsesTheOriginalSplitOpeningOrderAndItsGridQuantity() {
+        var s = new SqliteFillStore(dir.resolve("split-opening.sqlite"));
+        s.save(row(0, "BUY", "0.010", "100", "RBAL_BTCUSDT_I_old", "opening-first", "{}"));
+        s.save(row(1, "BUY", "0.005", "100", "RBAL_BTCUSDT_I_old", "opening-second",
+                "{\"cycleBaseGridQty\":0.003}"));
+        s.save(row(10, "CYCLE_END", "0", "100", "CYCLE_END_old", "old-end", "{\"targetRatio\":1}"));
+        s.save(row(20, "BUY", "0.03", "110", "RBAL_BTCUSDT_I_new", "other-opening", "{}"));
+        s.save(row(30, "CYCLE_END", "0", "110", "CYCLE_END_new", "other-end", "{\"targetRatio\":1}"));
+        s.continueCycle(resume("old-end", 10, 40));
+        s.save(row(50, "SELL", "0.004", "120", "RBAL_BTCUSDT_PS_resume", "resumed-sell", "{}"));
+        var summary = s.currentCycle(S, start.plusSeconds(60), n("120"));
+        assertEquals(0, n("0.015").compareTo(summary.initialOrderNetQty()));
+        assertEquals(0, n("0.003").compareTo(summary.originalBaseGridQty()));
+        assertEquals(0, n("0.011").compareTo(summary.cumulativeQty()));
+    }
     @Test void unarchivedTradeAndWrongOriginalStartAreRejectedAtomically(){
         var s=seed();var wrong=new RebalanceCycleContinuation("old-end",S,start.plusSeconds(1),start.plusSeconds(10),start.plusSeconds(40),n("100"),BigDecimal.ONE,n("50"),n("200"),false,false);
         assertThrows(IllegalStateException.class,()->s.continueCycle(wrong));assertNull(s.latestContinuation(S));

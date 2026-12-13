@@ -19,5 +19,12 @@ public interface BybitOrderQueryGateway {
         throw new UnsupportedOperationException("Gateway must implement complete bounded execution recovery");
     }
 
+    /** Read all pages for the time range and return executions for the specified orders. */
+    default List<FillEvent> fetchExecutionsForOrders(
+            String symbol, Set<String> clientOrderIds, Instant startInclusive, Instant endInclusive
+    ) {
+        return fetchExecutions(symbol, clientOrderIds, startInclusive, endInclusive);
+    }
+
     List<FillEvent> fetchRecentExecutions(String symbol, Set<String> clientOrderIds);
 }

@@ -1,10 +1,12 @@
 package com.btcgrid.app;
 
+import com.btcgrid.bybit.adapter.BybitAccountGateway;
 import com.btcgrid.bybit.adapter.BybitOrderSubmission;
 import com.btcgrid.bybit.adapter.BybitSdkMarketDataGateway;
 import com.btcgrid.bybit.adapter.BybitTradeGateway;
 import com.btcgrid.common.indicator.IndicatorCalculator;
 import com.btcgrid.common.model.AccountAssetSnapshot;
+import com.btcgrid.common.model.Candle;
 import com.btcgrid.common.model.FillEvent;
 import com.btcgrid.common.model.IndicatorSnapshot;
 import com.btcgrid.common.model.InstrumentSpec;
@@ -27,10 +29,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RebalanceServiceTest {
@@ -818,7 +823,7 @@ class RebalanceServiceTest {
     }
 
     @Test
-    void activeCycleTimeoutRequotesPairWithGridEngine() throws Exception {
+    void idlePollFetchesIndicatorsButActiveFillsAndRequotesUseQuotes() throws Exception {
         Path stateFile = Files.createTempFile("rebalance-state", ".json");
         WorkingOrderRegistry registry = new WorkingOrderRegistry();
         RecordingTradeGateway tradeGateway = new RecordingTradeGateway();
@@ -866,6 +871,7 @@ class RebalanceServiceTest {
         );
 
         service.onPoll();
+        assertEquals(1, marketDataGateway.snapshotCalls);
         OrderIntent initial = tradeGateway.submitted.get(0);
         service.onExecution(new FillEvent(
                 "initial-fill",
@@ -904,6 +910,8 @@ class RebalanceServiceTest {
         assertEquals(5, tradeGateway.submitted.size());
         assertTrue(tradeGateway.submitted.subList(submittedAfterPair, tradeGateway.submitted.size()).stream()
                 .allMatch(order -> order.clientOrderId().startsWith(RebalanceService.CLIENT_ORDER_PREFIX)));
+        assertEquals(1, marketDataGateway.snapshotCalls, "the active Cycle must never fetch candles");
+        assertTrue(marketDataGateway.quoteCalls > 0);
         Files.deleteIfExists(stateFile);
     }
 
@@ -1219,6 +1227,132 @@ class RebalanceServiceTest {
     }
 
     @Test
+    void combinedMonitorRequiresBothStrictComparisonsAgainstClosedCandles() throws Exception {
+        record Example(String price, String threshold, String close, RebalanceMonitorRule.Trigger trigger,
+                       boolean starts) {}
+        var below = RebalanceMonitorRule.Trigger.BELOW;
+        var above = RebalanceMonitorRule.Trigger.ABOVE;
+        for (Example example : List.of(
+                new Example("39850", "39850", "40100", below, false),
+                new Example("39850", "40000", "39850", below, false),
+                new Example("39850", "40000", "39720", below, false),
+                new Example("39850", "40000", "40100", below, true),
+                new Example("40100", "40000", "40050", above, true))) {
+            Path state = Files.createTempDirectory("rebalance-combined-monitor").resolve("state.json");
+            RebalanceMonitorStore store = new RebalanceMonitorStore(state);
+            var condition = new RebalanceMonitorRule.BollingerCondition(RebalanceMonitorRule.Interval.H4, example.trigger());
+            store.save(List.of(new RebalanceMonitorRule("mixed", "组合条件", true, TradeSide.BUY, example.trigger(),
+                    new BigDecimal(example.threshold()), new BigDecimal("5"), new BigDecimal("0.006"),
+                    BigDecimal.ONE, condition)));
+            RecordingTradeGateway orders = new RecordingTradeGateway();
+            FakeMarketDataGateway market = new FakeMarketDataGateway(new BigDecimal(example.price()));
+            market.candles = monitorCandles(market.timestamp, 240, example.close());
+            RebalanceService service = thresholdCycleService(state, orders, market,
+                    RebalanceMode.AUTO_LONG_BELOW, "100000", "0.001", () -> BigDecimal.ZERO);
+            service.configureMonitorStore(store);
+
+            service.onPoll();
+
+            assertEquals(example.starts() ? 1 : 0, orders.submitted.size(), example.toString());
+            assertEquals(List.of(240), market.requestedIntervals);
+            assertEquals(0, market.snapshotCalls);
+            assertEquals(condition, store.rules().get(0).bollinger());
+            assertEquals(0, new BigDecimal(example.close()).compareTo(
+                    service.currentMonitorBands().get(RebalanceMonitorRule.Interval.H4).lower()));
+            if (example.starts()) assertEquals(condition, store.active().orElseThrow().bollinger());
+            else assertTrue(store.active().isEmpty());
+        }
+    }
+
+    @Test
+    void monitorWithMissingClosedCandleWaitsAndAllowsNextPriceOnlyRule() throws Exception {
+        Path state = Files.createTempDirectory("rebalance-monitor-gap").resolve("state.json");
+        RebalanceMonitorStore store = new RebalanceMonitorStore(state);
+        var below = RebalanceMonitorRule.Trigger.BELOW;
+        var combined = new RebalanceMonitorRule("mixed", "组合条件", true, TradeSide.BUY, below,
+                new BigDecimal("40000"), new BigDecimal("5"), new BigDecimal("0.006"), BigDecimal.ONE,
+                new RebalanceMonitorRule.BollingerCondition(RebalanceMonitorRule.Interval.M15, below));
+        store.save(List.of(combined));
+        RecordingTradeGateway orders = new RecordingTradeGateway();
+        FakeMarketDataGateway market = new FakeMarketDataGateway(new BigDecimal("39850"));
+        market.candles = monitorCandles(market.timestamp, 15, "40100");
+        market.candles.remove(10);
+        RebalanceService service = thresholdCycleService(state, orders, market,
+                RebalanceMode.AUTO_LONG_BELOW, "100000", "0.001", () -> BigDecimal.ZERO);
+        service.configureMonitorStore(store);
+
+        service.onPoll();
+
+        assertTrue(orders.submitted.isEmpty());
+        assertTrue(service.currentMonitorBands().isEmpty());
+        assertTrue(new FileRebalanceStateStore(state).load().orElseThrow().message().contains("等待布林带数据"));
+        assertEquals(List.of(15), market.requestedIntervals);
+        var fallback = new RebalanceMonitorRule("price-only", "旧规则", true, TradeSide.BUY, below,
+                new BigDecimal("40000"), new BigDecimal("5"), new BigDecimal("0.006"), BigDecimal.ONE);
+        store.save(List.of(combined, fallback));
+        service.onPoll();
+
+        assertEquals(1, orders.submitted.size());
+        assertEquals("price-only", store.active().orElseThrow().id());
+        assertNull(store.active().orElseThrow().bollinger());
+    }
+
+    private static List<Candle> monitorCandles(Instant timestamp, int intervalMinutes, String closedPrice) {
+        long seconds = intervalMinutes * 60L;
+        Instant closedAt = Instant.ofEpochSecond(Math.floorDiv(timestamp.getEpochSecond(), seconds) * seconds);
+        List<Candle> candles = new ArrayList<>();
+        for (int offset = -19; offset <= 1; offset++) {
+            Instant close = closedAt.plusSeconds(offset * seconds);
+            BigDecimal price = new BigDecimal(offset == 1 ? "60000" : closedPrice);
+            candles.add(new Candle("BTCUSDT", close.minusSeconds(seconds), close, price, price, price, price, BigDecimal.ONE));
+        }
+        return candles;
+    }
+
+    @Test
+    void longMonitorStartsAtFullExposureAndStopsAt150Percent() throws Exception {
+        Path state = Files.createTempDirectory("rebalance-monitor-150").resolve("state.json");
+        RebalanceMonitorStore store = new RebalanceMonitorStore(state);
+        store.save(List.of(new RebalanceMonitorRule("long", "long", true, TradeSide.BUY,
+                RebalanceMonitorRule.Trigger.BELOW, new BigDecimal("10000"),
+                new BigDecimal("5"), new BigDecimal("0.006"), new BigDecimal("1.50"))));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> store.save(List.of(
+                new RebalanceMonitorRule("long", "long", true, TradeSide.BUY,
+                        RebalanceMonitorRule.Trigger.BELOW, new BigDecimal("10000"),
+                        new BigDecimal("5"), new BigDecimal("0.006"), new BigDecimal("1.5001")))));
+        RecordingTradeGateway gateway = new RecordingTradeGateway();
+        BigDecimal price = new BigDecimal("9000");
+        AtomicReference<BigDecimal> position = new AtomicReference<>(new BigDecimal("2"));
+        RebalanceService service = thresholdCycleService(state, gateway, price,
+                RebalanceMode.AUTO_LONG_BELOW, "100000", "0.001", position::get);
+        service.configureMonitorStore(store);
+        FileRebalanceStateStore stateStore = new FileRebalanceStateStore(state);
+
+        service.onPoll();
+
+        assertEquals(0, BigDecimal.ONE.compareTo(stateStore.load().orElseThrow().currentRatio()));
+        assertEquals(new BigDecimal("1.50"), store.active().orElseThrow().targetRatio());
+        assertEquals(1, gateway.submitted.size());
+        OrderIntent initial = gateway.submitted.get(0);
+        assertEquals(TradeSide.BUY, initial.side());
+        service.onExecution(new FillEvent("initial-fill", "BTCUSDT", initial.clientOrderId(),
+                initial.side(), initial.qty(), price, Instant.now(), initial.qty().multiply(price),
+                BigDecimal.ZERO, "USDT"), "test");
+
+        position.set(new BigDecimal("6.999"));
+        service.onPoll();
+        assertEquals("GRID_ACTIVE", stateStore.load().orElseThrow().status());
+
+        position.set(new BigDecimal("7"));
+        service.onPoll();
+        RebalanceState ended = stateStore.load().orElseThrow();
+        assertEquals("IDLE", ended.status());
+        assertEquals(0, new BigDecimal("1.50").compareTo(ended.currentRatio()));
+        assertEquals("target ratio reached; rebalance grid stopped", ended.message());
+        assertTrue(store.active().isEmpty());
+    }
+
+    @Test
     void shortMonitorUsesItsOwnConfigurableEndRatio() throws Exception {
         Path state = Files.createTempDirectory("rebalance-monitor-short").resolve("state.json");
         RebalanceMonitorStore store = new RebalanceMonitorStore(state);
@@ -1308,7 +1442,50 @@ class RebalanceServiceTest {
         }
     }
 
+    @Test
+    void cycleWaitsForReserveAndUsesTheCombinedRatioAfterConfirmation() throws Exception {
+        Path stateFile = Files.createTempDirectory("rebalance-reserve").resolve("state.json");
+        var trade = new RecordingTradeGateway();
+        var reserveAvailable = new java.util.concurrent.atomic.AtomicBoolean(false);
+        BybitAccountGateway accounts = new BybitAccountGateway() {
+            @Override
+            public AccountAssetSnapshot walletSnapshot(String type, String base, String quote, ProductCategory category, String symbol) {
+                return new AccountAssetSnapshot(Instant.now(), type, base, quote, new BigDecimal("8"),
+                        BigDecimal.ZERO, BigDecimal.ZERO, new BigDecimal("8"), new BigDecimal("800"));
+            }
+
+            @Override
+            public RebalanceAccounts rebalanceAccounts(String type, String base, String quote, ProductCategory category, String symbol) {
+                var main = walletSnapshot(type, base, quote, category, symbol);
+                if (!reserveAvailable.get()) return new RebalanceAccounts(main, null, "47755355", "test unavailable");
+                var combined = new AccountAssetSnapshot(main.timestamp(), type, base, quote, main.baseWalletBalance(),
+                        new BigDecimal("200"), BigDecimal.ZERO, main.netBaseQty(), new BigDecimal("1000"));
+                return new RebalanceAccounts(main, combined, "47755355", "");
+            }
+        };
+        RebalanceService service = autoCycleService(stateFile, trade, accounts);
+
+        service.onPoll();
+        assertTrue(trade.submitted.isEmpty());
+        assertTrue(new FileRebalanceStateStore(stateFile).load().orElseThrow().message().contains("暂停比例触发"));
+
+        reserveAvailable.set(true);
+        service.onPoll();
+        assertTrue(trade.submitted.isEmpty());
+        service.onPoll();
+        assertEquals(1, trade.submitted.size());
+        assertEquals(new BigDecimal("0.80000000"), new FileRebalanceStateStore(stateFile).load().orElseThrow().currentRatio());
+    }
+
     private RebalanceService autoCycleService(Path stateFile, RecordingTradeGateway tradeGateway, BigDecimal totalEquity) {
+        return autoCycleService(stateFile, tradeGateway,
+                (accountType, baseCoin, quoteCoin, positionCategory, symbol) -> new AccountAssetSnapshot(
+                        Instant.now(), accountType, baseCoin, quoteCoin, new BigDecimal("0.10"),
+                        totalEquity.subtract(new BigDecimal("10")), BigDecimal.ZERO, new BigDecimal("0.10"), totalEquity
+                ));
+    }
+
+    private RebalanceService autoCycleService(Path stateFile, RecordingTradeGateway tradeGateway, BybitAccountGateway accounts) {
         FakeMarketDataGateway marketDataGateway = new FakeMarketDataGateway(new BigDecimal("100"));
         RebalanceSettings settings = new RebalanceSettings(
                 true, RebalanceMode.AUTO_CYCLE, new BigDecimal("7"), new BigDecimal("0.005"), new BigDecimal("5"),
@@ -1327,10 +1504,7 @@ class RebalanceServiceTest {
         return new RebalanceService(
                 settings,
                 marketDataGateway,
-                (accountType, baseCoin, quoteCoin, positionCategory, symbol) -> new AccountAssetSnapshot(
-                        Instant.now(), accountType, baseCoin, quoteCoin, new BigDecimal("0.10"),
-                        totalEquity.subtract(new BigDecimal("10")), BigDecimal.ZERO, new BigDecimal("0.10"), totalEquity
-                ),
+                accounts,
                 tradeGateway,
                 new WorkingOrderRegistry(),
                 new FileRebalanceStateStore(stateFile),
@@ -1578,7 +1752,23 @@ class RebalanceServiceTest {
             Path stateFile, RecordingTradeGateway tradeGateway, BigDecimal price,
             RebalanceMode mode, String threshold, String singleGridQty
     ) {
-        FakeMarketDataGateway marketDataGateway = new FakeMarketDataGateway(price);
+        return thresholdCycleService(stateFile, tradeGateway, price, mode, threshold, singleGridQty,
+                () -> BigDecimal.ZERO);
+    }
+
+    private RebalanceService thresholdCycleService(
+            Path stateFile, RecordingTradeGateway tradeGateway, BigDecimal price,
+            RebalanceMode mode, String threshold, String singleGridQty, Supplier<BigDecimal> positionQty
+    ) {
+        return thresholdCycleService(stateFile, tradeGateway, new FakeMarketDataGateway(price), mode, threshold,
+                singleGridQty, positionQty);
+    }
+
+    private RebalanceService thresholdCycleService(
+            Path stateFile, RecordingTradeGateway tradeGateway, FakeMarketDataGateway marketDataGateway,
+            RebalanceMode mode, String threshold, String singleGridQty, Supplier<BigDecimal> positionQty
+    ) {
+        BigDecimal price = marketDataGateway.price;
         RebalanceSettings settings = new RebalanceSettings(
                 true, mode, new BigDecimal("6"), new BigDecimal(singleGridQty), new BigDecimal("5"),
                 ProductCategory.LINEAR, "BTCUSDT", "UNIFIED", "BTC", "USDT",
@@ -1588,15 +1778,16 @@ class RebalanceServiceTest {
                 new BigDecimal("0.001"), new BigDecimal("0.001"), Duration.ofMinutes(15), 1,
                 "rebalance-config.properties", stateFile.toString()
         );
-        BigDecimal netBaseQty = new BigDecimal("8");
+        BigDecimal baseBalance = new BigDecimal("8");
         BigDecimal totalEquity = price.multiply(BigDecimal.TEN);
         return new RebalanceService(
                 settings,
                 marketDataGateway,
-                (accountType, baseCoin, quoteCoin, positionCategory, symbol) -> new AccountAssetSnapshot(
-                        Instant.now(), accountType, baseCoin, quoteCoin, netBaseQty,
-                        totalEquity.subtract(netBaseQty.multiply(price)), BigDecimal.ZERO, netBaseQty, totalEquity
-                ),
+                (accountType, baseCoin, quoteCoin, positionCategory, symbol) -> {
+                    BigDecimal position = positionQty.get();
+                    return new AccountAssetSnapshot(Instant.now(), accountType, baseCoin, quoteCoin, baseBalance,
+                            totalEquity.subtract(baseBalance.multiply(price)), position, baseBalance.add(position), totalEquity);
+                },
                 tradeGateway,
                 new WorkingOrderRegistry(),
                 new FileRebalanceStateStore(stateFile),
@@ -1616,6 +1807,10 @@ class RebalanceServiceTest {
     private static class FakeMarketDataGateway extends BybitSdkMarketDataGateway {
         private final BigDecimal price;
         private Instant timestamp = Instant.now();
+        private int snapshotCalls;
+        private int quoteCalls;
+        private final List<Integer> requestedIntervals = new ArrayList<>();
+        private List<Candle> candles = List.of();
 
         FakeMarketDataGateway(BigDecimal price) {
             super(null, ProductCategory.SPOT, (IndicatorCalculator) null, 20, 20, new BigDecimal("2.0"));
@@ -1633,12 +1828,25 @@ class RebalanceServiceTest {
 
         @Override
         public MarketSnapshot latestSnapshot(String symbol) {
+            snapshotCalls++;
             return new MarketSnapshot(
                 symbol,
                 timestamp,
                 price,
                 new IndicatorSnapshot(timestamp, price, price, price, price)
             );
+        }
+
+        @Override
+        public MarketQuote latestQuote(String symbol) {
+            quoteCalls++;
+            return new MarketQuote(timestamp, price, price);
+        }
+
+        @Override
+        public List<Candle> recentCandles(String symbol, int intervalMinutes, int limit) {
+            requestedIntervals.add(intervalMinutes);
+            return candles;
         }
     }
 

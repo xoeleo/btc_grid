@@ -148,19 +148,15 @@ public class GridOrderPlanner {
             boolean ignoreBandCondition
     ) {
         BigDecimal currentPrice = marketSnapshot.lastPrice();
-        boolean aboveUpper = currentPrice.compareTo(marketSnapshot.indicators().bollUpper4h()) > 0;
-        boolean belowLower = currentPrice.compareTo(marketSnapshot.indicators().bollLower4h()) < 0;
-        if (!ignoreBandCondition && !aboveUpper && !belowLower) {
-            return null;
-        }
         TradeSide side = ignoreBandCondition
                 ? manualInitialSide(config)
-                : bandInitialSide(aboveUpper, belowLower);
-        if (config.entryDirection().isSpotLongOnly()) {
-            side = TradeSide.BUY;
-        }
+                : bandInitialSide(currentPrice.compareTo(marketSnapshot.indicators().bollUpper4h()) > 0,
+                        currentPrice.compareTo(marketSnapshot.indicators().bollLower4h()) < 0);
         if (side == null) {
             return null;
+        }
+        if (config.entryDirection().isSpotLongOnly()) {
+            side = TradeSide.BUY;
         }
         if ((side == TradeSide.BUY && !config.entryDirection().allowsLongEntry())
                 || (side == TradeSide.SELL && !config.entryDirection().allowsShortEntry())) {

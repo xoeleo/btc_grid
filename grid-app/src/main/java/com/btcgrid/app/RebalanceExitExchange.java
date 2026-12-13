@@ -1,6 +1,7 @@
 package com.btcgrid.app;
 
 import com.btcgrid.bybit.adapter.BybitSdkClientFactory;
+import com.btcgrid.bybit.adapter.BybitSdkOrderQueryGateway;
 import com.btcgrid.common.model.*;
 import com.bybit.api.client.domain.trade.request.TradeOrderRequest;
 import com.bybit.api.client.domain.market.request.MarketDataRequest;
@@ -15,12 +16,15 @@ import java.util.*;
 public final class RebalanceExitExchange implements RebalanceProfitExit.Exchange {
     private final BybitSdkClientFactory factory;
     private final String symbol;
+    private final BybitSdkOrderQueryGateway orderHistory;
     private static final ObjectMapper JSON = new ObjectMapper();
     public RebalanceExitExchange(BybitSdkClientFactory factory, String symbol) {
-        this.factory = factory; this.symbol = symbol;
+        this.factory = factory;
+        this.symbol = symbol;
+        this.orderHistory = new BybitSdkOrderQueryGateway(factory, ProductCategory.LINEAR);
     }
     private TradeOrderRequest.TradeOrderRequestBuilder request() {
-        return TradeOrderRequest.builder().category(com.bybit.api.client.domain.CategoryType.LINEAR).symbol(symbol).limit(50);
+        return TradeOrderRequest.builder().category(CategoryType.LINEAR).symbol(symbol).limit(50);
     }
     private JsonNode checked(Object response) {
         JsonNode root = JSON.valueToTree(response);
@@ -58,8 +62,7 @@ public final class RebalanceExitExchange implements RebalanceProfitExit.Exchange
         JsonNode result = checked(factory.createTradeRestClient().getOpenOrders(request().orderLinkId(id).build()));
         JsonNode node = find(result, id);
         if (node == null) {
-            result = checked(factory.createTradeRestClient().getOrderHistory(request().orderLinkId(id).build()));
-            node = find(result, id);
+            node = orderHistory.findRecentOrder(symbol, id).orElse(null);
         }
         if (node == null) return null;
         Map<String, FillEvent> fills = new LinkedHashMap<>();

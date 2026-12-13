@@ -421,6 +421,9 @@ public class GridStrategyEngine {
             MarketSnapshot marketSnapshot,
             StrategyLedgerSnapshot ledgerSnapshot
     ) {
+        if (indicatorSnapshot == null && manualStartMode && config.classicReduceSizing()) {
+            return false;
+        }
         boolean outsideBand = marketSnapshot.lastPrice().compareTo(indicatorSnapshot.bollUpper4h()) > 0
                 || marketSnapshot.lastPrice().compareTo(indicatorSnapshot.bollLower4h()) < 0;
         if (!outsideBand || ledgerSnapshot.netQty().signum() == 0) {

@@ -16,45 +16,47 @@ class RebalanceWaterExitTest {
     static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule());
     static BigDecimal d(String s) { return new BigDecimal(s); }
 
-    @Test void losingAndExactlyBreakevenRunGridButProfitPausesBothSides() throws Exception {
+    @Test void losingBreakevenAndProfitablePricesBelowThresholdKeepGridOrders() throws Exception {
         Fixture f = new Fixture();
+        f.open.add(f.order("RBAL_grid", TradeSide.SELL, OrderStatus.NEW, d("0.006"), d("101000")));
         f.price = d("99000"); assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
         f.price = d("100000"); assertFalse(f.poll());
-        f.price = d("100001"); assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
-        assertTrue(f.submitted.isEmpty());
+        f.price = d("100500"); assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
+        assertTrue(f.canceled.isEmpty()); assertTrue(f.submitted.isEmpty());
     }
-    @Test void cancelAckUnknownHistoryAndIncompleteFillsNeverReleaseCloseOrder() throws Exception {
-        Fixture f = new Fixture(); f.price = d("101000");
+    @Test void cancellationWaitsForCompleteEvidenceAndRechecksTheExitThreshold() throws Exception {
+        Fixture f = new Fixture(); f.price = d("102000");
         WorkingOrder old = f.order("RBAL_grid", TradeSide.BUY, OrderStatus.NEW, d("0.006"), d("99000"));
         f.open.add(old); f.registry.trackRemote(old);
         assertTrue(f.poll()); assertEquals(List.of(old.clientOrderId()), f.canceled); assertTrue(f.submitted.isEmpty());
-        f.open.clear(); f.poll(); assertTrue(f.submitted.isEmpty());
+        f.open.clear(); f.price = d("100500");
+        assertTrue(f.poll()); assertTrue(f.submitted.isEmpty());
         f.evidence.put(old.clientOrderId(), new RebalanceProfitExit.Evidence(old.withStatus(OrderStatus.CANCELED, Instant.now(), ""), d("0.001"), List.of()));
-        f.poll(); assertTrue(f.submitted.isEmpty());
+        assertTrue(f.poll()); assertTrue(f.submitted.isEmpty());
         FillEvent fill = f.fill(old.clientOrderId(), TradeSide.BUY, d("0.001"), d("99000"));
         f.evidence.put(old.clientOrderId(), new RebalanceProfitExit.Evidence(old.withStatus(OrderStatus.CANCELED, Instant.now(), ""), d("0.001"), List.of(fill)));
-        f.poll(); assertEquals(1, f.submitted.size());
-        assertEquals(0, d("0.050").compareTo(f.submitted.get(0).qty()));
+        assertFalse(f.poll()); assertTrue(f.submitted.isEmpty());
+        f.price = d("101000"); assertTrue(f.poll()); assertEquals(1, f.submitted.size());
+        assertEquals(0, d("0.101").compareTo(f.submitted.get(0).qty()));
         assertEquals(0, d("0.101").compareTo(f.qty));
     }
-    @Test void halfOnceThenDynamicWaterAndSecondExcursionHalvesAgain() throws Exception {
-        Fixture f = new Fixture(); f.price = d("101000"); f.poll();
-        OrderIntent first = f.submitted.get(0);
-        assertEquals(TradeSide.SELL, first.side()); assertEquals(0, d("0.050").compareTo(first.qty()));
-        assertFalse(first.reduceOnly());
-        f.finish(first); f.price = d("100000"); f.poll(); assertEquals("PAUSED", f.exit.phase());
-        BigDecimal waterAfter = RebalanceWaterExit.water(f.cycle());
-        assertEquals(0, d("99000").compareTo(waterAfter));
-        f.recreate(); f.poll(); assertEquals(1, f.submitted.size()); // halfDone survives restart
-        f.price = d("98900"); assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
-        f.price = d("99990"); assertTrue(f.poll());
-        assertEquals(1, f.submitted.size()); assertEquals("PAUSED", f.exit.phase());
-        f.price = d("100000"); f.poll(); assertEquals(1, f.submitted.size());
-        f.price = d("100000.1"); f.poll();
-        assertEquals(2, f.submitted.size()); assertEquals(0, d("0.025").compareTo(f.submitted.get(1).qty()));
+    @Test void legacyProfitPauseResumesBelowThresholdAfterReconciliationAcrossRestart() throws Exception {
+        Fixture f = new Fixture(); f.price = d("100500");
+        WorkingOrder order = f.order("RBAL_old", TradeSide.SELL, OrderStatus.NEW, d("0.006"), d("101000"));
+        var control = new RebalanceWaterExit.Control();
+        control.cycleStartMillis = START.toEpochMilli();
+        control.phase = "PAUSED";
+        control.trackedOrderIds.add(order.clientOrderId());
+        JSON.writeValue(f.path.toFile(), control);
+        f.recreate();
+        assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
+        f.evidence.put(order.clientOrderId(), new RebalanceProfitExit.Evidence(
+                order.withStatus(OrderStatus.CANCELED, Instant.now(), ""), BigDecimal.ZERO, List.of()));
+        assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
+        f.recreate(); assertFalse(f.poll()); assertFalse(f.exit.frozen()); assertTrue(f.submitted.isEmpty());
     }
-    @Test void twoPercentJumpsDirectlyToFullCloseAndEndsOnlyAfterConfirmedExecution() throws Exception {
-        Fixture f = new Fixture(); f.price = d("102000"); assertTrue(f.poll());
+    @Test void onePercentJumpsDirectlyToFullCloseAndEndsOnlyAfterConfirmedExecution() throws Exception {
+        Fixture f = new Fixture(); f.price = d("101000"); assertTrue(f.poll());
         assertFalse(f.exit.complete()); OrderIntent all = f.submitted.get(0);
         assertEquals(0, f.qty.compareTo(all.qty()));
         f.price = d("99000"); f.poll(); assertEquals("EXITING", f.exit.phase()); // full exit committed
@@ -64,120 +66,128 @@ class RebalanceWaterExitTest {
         f.price = d("99000"); assertFalse(f.exit.poll(f.market(), f.start, false));
         assertEquals("GRID", f.exit.phase());
     }
-    @Test void shortUsesMirroredThresholdsAndBuysBackHalfThenAll() throws Exception {
+    @Test void shortUsesMirroredThresholdAndBuysBackTheEntirePosition() throws Exception {
         Fixture f = new Fixture(); f.qty = d("-0.1"); f.value = d("-10000");
         f.entryDirection = "SHORT";
         f.price = d("101000"); assertFalse(f.poll());
-        f.price = d("99999"); assertTrue(f.poll()); assertTrue(f.submitted.isEmpty());
-        f.price = d("99000"); f.poll(); OrderIntent half = f.submitted.get(0);
-        assertEquals(TradeSide.BUY, half.side()); assertEquals(0, d("0.05").compareTo(half.qty()));
-        f.finish(half); f.poll(); assertEquals("PAUSED", f.exit.phase());
-        assertEquals(0, d("101000").compareTo(RebalanceWaterExit.water(f.cycle())));
-        f.price = d("98980"); f.poll(); OrderIntent all = f.submitted.get(1);
-        assertEquals(TradeSide.BUY, all.side()); assertEquals(0, d("0.05").compareTo(all.qty()));
+        f.price = d("99999"); assertFalse(f.poll()); assertTrue(f.submitted.isEmpty());
+        f.price = d("99000.1"); assertFalse(f.poll()); assertTrue(f.submitted.isEmpty());
+        f.price = d("99000"); f.poll(); OrderIntent all = f.submitted.get(0);
+        assertEquals(TradeSide.BUY, all.side()); assertEquals(0, d("0.1").compareTo(all.qty()));
         f.finish(all); f.poll(); assertTrue(f.exit.complete());
     }
-    @Test void fundingChangesWaterAndCanResumeGridWithoutPriceChange() throws Exception {
-        Fixture f = new Fixture(); f.price = d("100500"); f.poll(); assertEquals("PAUSED", f.exit.phase());
+    @Test void fundingChangesWaterAndMovesTheExitThreshold() throws Exception {
+        Fixture f = new Fixture(); f.price = d("100500"); assertFalse(f.poll());
         f.fees = d("200"); assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
         assertEquals(0, d("102000").compareTo(RebalanceWaterExit.water(f.cycle())));
+        f.price = d("103019.9"); assertFalse(f.poll()); assertTrue(f.submitted.isEmpty());
         f.price = d("103020"); f.poll(); assertEquals(1, f.submitted.size());
     }
-    @Test void longHalfAndFullWaitUntilPriceIsStrictlyAboveCycleEntry() throws Exception {
-        for (String trigger : List.of("101000", "102000")) {
-            Fixture f = new Fixture(); f.startPrice = d("103000"); f.price = d(trigger);
-            assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
-            assertTrue(f.submitted.isEmpty());
-            assertTrue(f.exit.message().contains("高于开单价"));
-            f.recreate(); f.poll(); assertTrue(f.submitted.isEmpty());
-            f.price = f.startPrice; f.poll(); assertTrue(f.submitted.isEmpty());
-            f.price = d("103000.1"); f.poll();
+    @Test void longCanExitAtOnePercentBelowOrAtCycleEntry() throws Exception {
+        for (BigDecimal entry : Arrays.asList(d("102000"), d("101000"), null)) {
+            Fixture f = new Fixture(); f.startPrice = entry; f.price = d("101000");
+            assertTrue(f.poll());
             assertEquals("EXITING", f.exit.phase()); assertEquals(1, f.submitted.size());
             assertEquals(TradeSide.SELL, f.submitted.get(0).side());
             assertEquals(0, f.qty.compareTo(f.submitted.get(0).qty()));
         }
     }
-    @Test void shortHalfAndFullWaitUntilPriceIsStrictlyBelowCycleEntry() throws Exception {
-        for (String trigger : List.of("99000", "98000")) {
+    @Test void shortCanExitAtOnePercentAboveOrAtCycleEntry() throws Exception {
+        for (BigDecimal entry : Arrays.asList(d("98000"), d("99000"), null)) {
             Fixture f = new Fixture(); f.qty = d("-0.1"); f.value = d("-10000");
-            f.entryDirection = "SHORT"; f.startPrice = d("97000"); f.price = d(trigger);
-            assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
-            assertTrue(f.submitted.isEmpty());
-            f.recreate(); f.poll(); assertTrue(f.submitted.isEmpty());
-            f.price = f.startPrice; f.poll(); assertTrue(f.submitted.isEmpty());
-            f.price = d("96999.9"); f.poll();
+            f.entryDirection = "SHORT"; f.startPrice = entry; f.price = d("99000");
+            assertTrue(f.poll());
             assertEquals("EXITING", f.exit.phase()); assertEquals(1, f.submitted.size());
             assertEquals(TradeSide.BUY, f.submitted.get(0).side());
             assertEquals(0, f.qty.abs().compareTo(f.submitted.get(0).qty()));
         }
     }
-    @Test void favorableEntryPriceDoesNotReplaceWaterProfitThresholds() throws Exception {
+    @Test void bothDirectionsKeepTradingUntilTheWaterProfitReachesOnePercent() throws Exception {
         for (String direction : List.of("LONG", "SHORT")) {
             Fixture f = new Fixture(); f.entryDirection = direction;
             if ("SHORT".equals(direction)) { f.qty = f.qty.negate(); f.value = f.value.negate(); }
             f.price = d("LONG".equals(direction) ? "100999.9" : "99000.1");
-            assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
+            assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
             assertTrue(f.submitted.isEmpty());
             f.price = d("LONG".equals(direction) ? "101000" : "99000"); f.poll();
-            assertEquals("HALF", f.exit.phase()); assertEquals(1, f.submitted.size());
-            assertEquals(0, d("0.05").compareTo(f.submitted.get(0).qty()));
+            assertEquals("EXITING", f.exit.phase()); assertEquals(1, f.submitted.size());
+            assertEquals(0, d("0.1").compareTo(f.submitted.get(0).qty()));
         }
     }
-    @Test void missingOrInvalidEntryDetailsBlockAutomaticThresholdExits() throws Exception {
-        for (BigDecimal entry : Arrays.asList(null, BigDecimal.ZERO, d("-1"))) {
-            Fixture f = new Fixture(); f.startPrice = entry; f.price = d("102000");
-            assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase()); assertTrue(f.submitted.isEmpty());
-        }
+    @Test void unknownDirectionBlocksAutomaticExit() throws Exception {
         for (String direction : Arrays.asList(null, "UNKNOWN")) {
             Fixture f = new Fixture(); f.entryDirection = direction; f.price = d("102000");
-            assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase()); assertTrue(f.submitted.isEmpty());
+            assertFalse(f.poll()); assertEquals("GRID", f.exit.phase()); assertTrue(f.submitted.isEmpty());
         }
     }
-    @Test void nonpositiveDynamicWaterStillRequiresFavorableEntryPrice() throws Exception {
+    @Test void nonpositiveDynamicWaterAllowsLongExitBelowEntry() throws Exception {
         Fixture f = new Fixture(); f.value = d("-100"); f.price = d("99999");
-        assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase()); assertTrue(f.submitted.isEmpty());
-        f.price = d("100000"); f.poll(); assertTrue(f.submitted.isEmpty());
-        f.price = d("100000.1"); f.poll();
+        assertTrue(f.poll());
         assertEquals("EXITING", f.exit.phase()); assertEquals(1, f.submitted.size());
     }
     @Test void partialFillWaitsAndRequoteWaitsForTerminalEvidenceBeforeReplacement() throws Exception {
-        Fixture f = new Fixture(); f.price = d("101000"); f.poll(); OrderIntent half = f.submitted.get(0);
-        f.partial(half, d("0.02")); f.poll(); assertEquals(1, f.submitted.size());
+        Fixture f = new Fixture(); f.price = d("102000"); f.poll(); OrderIntent close = f.submitted.get(0);
+        f.partial(close, d("0.02")); f.poll(); assertEquals(1, f.submitted.size());
         assertEquals(0, d("0.08").compareTo(f.qty));
-        f.price = d("101100"); f.poll(); assertTrue(f.canceled.contains(half.clientOrderId()));
+        f.price = d("102100"); f.poll(); assertTrue(f.canceled.contains(close.clientOrderId()));
         assertEquals(1, f.submitted.size());
-        WorkingOrder row = f.evidence.get(half.clientOrderId()).order();
-        var ev = f.evidence.get(half.clientOrderId()); f.open.clear();
-        f.evidence.put(half.clientOrderId(), new RebalanceProfitExit.Evidence(row.withStatus(OrderStatus.CANCELED, Instant.now(), ""), ev.executedQty(), ev.fills()));
+        WorkingOrder row = f.evidence.get(close.clientOrderId()).order();
+        var ev = f.evidence.get(close.clientOrderId()); f.open.clear();
+        f.evidence.put(close.clientOrderId(), new RebalanceProfitExit.Evidence(row.withStatus(OrderStatus.CANCELED, Instant.now(), ""), ev.executedQty(), ev.fills()));
         f.poll(); assertEquals(2, f.submitted.size());
-        assertEquals(0, d("0.030").compareTo(f.submitted.get(1).qty()));
+        assertEquals(0, d("0.080").compareTo(f.submitted.get(1).qty()));
     }
     @Test void submissionTimeoutAndRestartNeverDuplicateUnknownOrder() throws Exception {
-        Fixture f = new Fixture(); f.price = d("101000"); f.failSubmit = true;
+        Fixture f = new Fixture(); f.price = d("102000"); f.failSubmit = true;
         assertThrows(IllegalStateException.class, f::poll); assertEquals(1, f.submitted.size());
         f.recreate(); assertTrue(f.poll()); assertEquals(1, f.submitted.size());
         assertTrue(f.exit.message().contains("未知"));
     }
-    @Test void belowWaterCancelsPendingHalfAndWaitsBeforeGridResume() throws Exception {
-        Fixture f = new Fixture(); f.price = d("101000"); f.poll(); OrderIntent half = f.submitted.get(0);
-        f.partial(half, d("0.01")); f.poll();
-        f.price = d("99000"); assertTrue(f.poll()); assertEquals("RESUMING", f.exit.phase());
-        f.open.clear(); var ev = f.evidence.get(half.clientOrderId());
-        f.evidence.put(half.clientOrderId(), new RebalanceProfitExit.Evidence(ev.order().withStatus(OrderStatus.CANCELED, Instant.now(), ""), ev.executedQty(), ev.fills()));
-        assertFalse(f.poll()); assertEquals("GRID", f.exit.phase()); assertEquals(0, d("0.09").compareTo(f.qty));
+    @Test void legacyHalfOrderIsCanceledAndReconciledBeforeApplyingTheFullExitRule() throws Exception {
+        Fixture f = new Fixture(); f.price = d("100500");
+        String oldId = "RBAL_WATER_legacy_half";
+        WorkingOrder old = f.order(oldId, TradeSide.SELL, OrderStatus.NEW, d("0.05"), f.price);
+        var control = new RebalanceWaterExit.Control();
+        control.cycleStartMillis = START.toEpochMilli();
+        control.phase = "HALF";
+        control.targetAbsQty = d("0.05");
+        control.pendingOrderId = oldId;
+        control.trackedOrderIds.add(oldId);
+        JSON.writeValue(f.path.toFile(), control);
+        f.open.add(old);
+        f.recreate();
+
+        assertTrue(f.poll()); assertEquals(List.of(oldId), f.canceled);
+        f.open.clear(); assertTrue(f.poll()); assertTrue(f.submitted.isEmpty());
+        WorkingOrder canceled = old.withStatus(OrderStatus.CANCELED, Instant.now(), "");
+        f.evidence.put(oldId, new RebalanceProfitExit.Evidence(canceled, d("0.01"), List.of()));
+        assertTrue(f.poll()); assertTrue(f.submitted.isEmpty());
+        f.evidence.put(oldId, new RebalanceProfitExit.Evidence(canceled, d("0.01"),
+                List.of(f.fill(oldId, TradeSide.SELL, d("0.01"), f.price))));
+        assertFalse(f.poll()); assertEquals("GRID", f.exit.phase()); assertTrue(f.submitted.isEmpty());
+        assertEquals(0, d("0.09").compareTo(f.qty));
+        f.price = d("101000"); assertTrue(f.poll()); assertEquals("EXITING", f.exit.phase());
+        assertEquals(0, d("0.09").compareTo(f.submitted.get(0).qty()));
     }
     @Test void ratioCompletionCancelsAndKeepsBtcRatherThanFlattening() throws Exception {
         Fixture f = new Fixture(); f.price = d("99000"); f.poll();
         assertTrue(f.exit.poll(f.market(), START, true)); assertTrue(f.exit.complete());
         assertEquals(0, d("0.1").compareTo(f.qty)); assertTrue(f.submitted.isEmpty());
     }
-    @Test void projectedProfitableExecutionFreezesBeforeNewGridPair() throws Exception {
-        Fixture f = new Fixture(); f.price = d("99990"); f.poll();
-        f.exit.beforeFill(f.fill("RBAL_grid", TradeSide.SELL, d("0.006"), d("101000")), f.market());
+    @Test void projectedExecutionFreezesOnlyWhenItCrossesTheExitThreshold() throws Exception {
+        Fixture f = new Fixture(); f.price = d("100500"); f.poll();
+        FillEvent fill = f.fill("RBAL_grid", TradeSide.SELL, d("0.006"), d("101000"));
+        f.exit.beforeFill(fill, f.market());
+        assertFalse(f.exit.frozen()); assertEquals("GRID", f.exit.phase());
+        f.price = d("100950"); assertFalse(f.poll());
+        f.exit.beforeFill(fill, f.market());
         assertTrue(f.exit.frozen()); assertEquals("PAUSED", f.exit.phase());
+        f.apply(fill); assertTrue(f.poll()); assertEquals("EXITING", f.exit.phase());
+        assertEquals(0, d("0.094").compareTo(f.submitted.get(0).qty()));
     }
-    @Test void smallHalfNeverRoundsUpAndManualTakeoverReleasesFrozenState() throws Exception {
-        Fixture f = new Fixture(); f.qty = d("0.001"); f.value = d("100"); f.price = d("101000");
+    @Test void manualTakeoverReleasesFrozenState() throws Exception {
+        Fixture f = new Fixture(); f.price = d("102000");
+        f.open.add(f.order("RBAL_grid", TradeSide.SELL, OrderStatus.NEW, d("0.006"), d("102100")));
         f.poll(); assertTrue(f.submitted.isEmpty()); assertEquals("PAUSED", f.exit.phase());
         f.exit.finishExternalExit(); f.recreate(); assertFalse(f.exit.frozen());
         assertFalse(f.exit.poll(f.market(), null, false));
@@ -199,12 +209,12 @@ class RebalanceWaterExitTest {
         assertEquals(0, d("0.009").compareTo(f.exit.requestManualReduction(f.market())));
         f.poll(); assertEquals(0, d("0.009").compareTo(f.submitted.get(1).qty()));
     }
-    @Test void manualShortReductionBuysBackAndKeepsProfitableCyclePaused() throws Exception {
+    @Test void manualShortReductionBuysBackAndReturnsToGridBelowTheExitThreshold() throws Exception {
         Fixture f = new Fixture(); f.qty = d("-0.1"); f.value = d("-10000"); f.entryDirection = "SHORT";
         f.price = d("99500"); f.poll();
         f.exit.requestManualReduction(f.market()); f.poll(); OrderIntent order = f.submitted.get(0);
         assertEquals(TradeSide.BUY, order.side()); assertEquals(0, d("0.01").compareTo(order.qty()));
-        f.finish(order); assertTrue(f.poll()); assertEquals("PAUSED", f.exit.phase());
+        f.finish(order); assertFalse(f.poll()); assertEquals("GRID", f.exit.phase());
         assertEquals(0, d("-0.09").compareTo(f.qty)); assertFalse(f.exit.complete());
     }
     @Test void manualCancellationRaceKeepsClickQuantityAndWaitsForCompleteEvidence() throws Exception {
@@ -232,9 +242,9 @@ class RebalanceWaterExitTest {
         Fixture f = new Fixture(); f.qty = d("0.009"); f.value = d("900"); f.price = d("99000"); f.poll();
         assertThrows(IllegalStateException.class, () -> f.exit.requestManualReduction(f.market()));
         assertEquals("GRID", f.exit.phase());
-        f.qty = d("0.1"); f.value = d("10000"); f.price = d("101000"); f.poll();
+        f.qty = d("0.1"); f.value = d("10000"); f.price = d("102000"); f.poll();
         assertThrows(IllegalStateException.class, () -> f.exit.requestManualReduction(f.market()));
-        assertEquals("HALF", f.exit.phase());
+        assertEquals("EXITING", f.exit.phase());
     }
 
     @Test void manualLongAdditionRoundsDownAndCanRepeatAfterConfirmedFill() throws Exception {
@@ -252,19 +262,18 @@ class RebalanceWaterExitTest {
         assertEquals(0, d("0.013").compareTo(f.exit.requestManualAddition(f.market())));
     }
 
-    @Test void manualShortAdditionSellsAndProfitableLongStillStaysPausedAfterAddition() throws Exception {
+    @Test void manualAdditionReturnsBothSidesToGridBelowTheExitThreshold() throws Exception {
         Fixture f = new Fixture(); f.qty = d("-0.1"); f.value = d("-10000"); f.entryDirection = "SHORT";
         f.price = d("100500"); f.poll(); f.exit.requestManualAddition(f.market()); f.poll();
         OrderIntent order = f.submitted.get(0);
         assertEquals(TradeSide.SELL, order.side()); assertFalse(order.reduceOnly());
         f.finish(order); assertFalse(f.poll()); assertEquals(0, d("-0.110").compareTo(f.qty));
 
-        Fixture paused = new Fixture(); paused.price = d("100500"); paused.poll();
-        assertEquals("PAUSED", paused.exit.phase());
-        paused.exit.requestManualAddition(paused.market()); paused.poll();
-        paused.finish(paused.submitted.get(0)); assertTrue(paused.poll());
-        assertEquals("PAUSED", paused.exit.phase()); assertFalse(paused.exit.complete());
-        assertEquals(1, paused.submitted.size()); assertEquals(0, d("0.110").compareTo(paused.qty));
+        Fixture profitable = new Fixture(); profitable.price = d("100500"); assertFalse(profitable.poll());
+        profitable.exit.requestManualAddition(profitable.market()); profitable.poll();
+        profitable.finish(profitable.submitted.get(0)); assertFalse(profitable.poll());
+        assertEquals("GRID", profitable.exit.phase()); assertFalse(profitable.exit.complete());
+        assertEquals(1, profitable.submitted.size()); assertEquals(0, d("0.110").compareTo(profitable.qty));
     }
 
     @Test void manualAdditionWaitsForCancellationRaceAndKeepsClickTimeQuantityAcrossRestart() throws Exception {
@@ -382,9 +391,9 @@ class RebalanceWaterExitTest {
         assertThrows(IllegalStateException.class, () -> f.exit.requestManualAddition(f.market()));
         f.entryDirection = "LONG"; f.exit.requestManualReduction(f.market());
         assertThrows(IllegalStateException.class, () -> f.exit.requestManualAddition(f.market()));
-        Fixture automatic = new Fixture(); automatic.price = d("101000"); automatic.poll();
+        Fixture automatic = new Fixture(); automatic.price = d("102000"); automatic.poll();
         assertThrows(IllegalStateException.class, () -> automatic.exit.requestManualAddition(automatic.market()));
-        assertEquals("HALF", automatic.exit.phase());
+        assertEquals("EXITING", automatic.exit.phase());
     }
 
     @Test void manualAdditionRejectsStaleMarketAndDirectionOrCapacityChangeDuringCancellation() throws Exception {

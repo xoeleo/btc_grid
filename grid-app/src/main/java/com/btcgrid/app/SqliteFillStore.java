@@ -327,13 +327,14 @@ public class SqliteFillStore implements FillStore {
                 }
                 try (PreparedStatement insert = connection.prepareStatement("""
                         insert into cycle_continuations(end_execution_id,symbol,cycle_started_millis,
-                          paused_millis,resumed_millis,reference_price,target_ratio,low_price,high_price,target_rearmed,ready)
-                        values(?,?,?,?,?,?,?,?,?,0,0)
+                          paused_millis,resumed_millis,reference_price,target_ratio,low_price,high_price,target_rearmed,ready,base_grid_qty)
+                        values(?,?,?,?,?,?,?,?,?,0,0,?)
                         """)) {
                     insert.setString(1,c.endExecutionId()); insert.setString(2,c.symbol());
                     insert.setLong(3,c.cycleStartedAt().toEpochMilli()); insert.setLong(4,c.pausedAt().toEpochMilli()); insert.setLong(5,c.resumedAt().toEpochMilli());
                     insert.setString(6,c.referencePrice().toPlainString()); insert.setString(7,c.targetRatio().toPlainString());
                     insert.setString(8,c.lowPrice().toPlainString()); insert.setString(9,c.highPrice().toPlainString());
+                    insert.setString(10, c.baseGridQty() == null ? null : c.baseGridQty().toPlainString());
                     insert.executeUpdate();
                 }
                 tx.execute("COMMIT");
@@ -353,12 +354,14 @@ public class SqliteFillStore implements FillStore {
             s.setString(1, symbol);
             try (ResultSet r = s.executeQuery()) {
                 if (!r.next()) return null;
+                String baseGridQty = r.getString("base_grid_qty");
                 return new RebalanceCycleContinuation(r.getString("end_execution_id"), r.getString("symbol"),
                         Instant.ofEpochMilli(r.getLong("cycle_started_millis")),
                         Instant.ofEpochMilli(r.getLong("paused_millis")), Instant.ofEpochMilli(r.getLong("resumed_millis")),
                         new BigDecimal(r.getString("reference_price")),new BigDecimal(r.getString("target_ratio")),
                         new BigDecimal(r.getString("low_price")),new BigDecimal(r.getString("high_price")),
-                        r.getInt("target_rearmed") != 0, r.getInt("ready") != 0);
+                        r.getInt("target_rearmed") != 0, r.getInt("ready") != 0,
+                        baseGridQty == null ? null : new BigDecimal(baseGridQty));
             }
         } catch (SQLException e) { throw new IllegalStateException("读取 Cycle 续跑记录失败",e); }
     }
@@ -1275,6 +1278,11 @@ public class SqliteFillStore implements FillStore {
         int sellCount72h = 0;
         Instant since24h = now.minusSeconds(24 * 60 * 60);
         Instant since72h = now.minusSeconds(72 * 60 * 60);
+        FillRecord openingFill = fills.stream()
+                .filter(fill -> trading(fill) && isCycleInitial(fill))
+                .findFirst().orElse(null);
+        BigDecimal initialOrderNetQty = BigDecimal.ZERO;
+        BigDecimal originalBaseGridQty = null;
         FillRecord latest = null;
         for (FillRecord fill : fills) {
             latest = fill;
@@ -1297,6 +1305,13 @@ public class SqliteFillStore implements FillStore {
             BigDecimal fee = fill.fee() == null ? BigDecimal.ZERO : fill.fee();
             BigDecimal beforeQty = cumulativeQty;
             BigDecimal netQtyDelta = netQtyDelta(fill.symbol(), fill.side(), qty, fee, fill.feeCurrency());
+            if (openingFill != null && openingFill.clientOrderId().equals(fill.clientOrderId())
+                    && openingFill.side().equals(fill.side())) {
+                initialOrderNetQty = initialOrderNetQty.add(netQtyDelta, MATH_CONTEXT);
+                if (originalBaseGridQty == null) {
+                    originalBaseGridQty = metadataDecimal(fill, "cycleBaseGridQty");
+                }
+            }
             if ("BUY".equals(fill.side())) {
                 buyCount++;
                 buyQty = buyQty.add(qty, MATH_CONTEXT);
@@ -1407,7 +1422,9 @@ public class SqliteFillStore implements FillStore {
                 buyCount24h,
                 sellCount24h,
                 buyCount72h,
-                sellCount72h
+                sellCount72h,
+                openingFill == null ? null : initialOrderNetQty.abs(),
+                originalBaseGridQty
         );
     }
 
@@ -1508,12 +1525,14 @@ public class SqliteFillStore implements FillStore {
                       cycle_started_millis integer not null, paused_millis integer not null, resumed_millis integer not null,
                       reference_price text not null, target_ratio text not null,
                       low_price text not null, high_price text not null,
-                      target_rearmed integer not null default 0, ready integer not null default 0
+                      target_rearmed integer not null default 0, ready integer not null default 0,
+                      base_grid_qty text
                     )
                     """);
             statement.execute("create table if not exists cycle_fill_owners(execution_id text primary key, root_id text not null)");
             statement.execute("create index if not exists idx_cycle_fill_owner on cycle_fill_owners(root_id)");
             statement.execute("create table if not exists active_cycle_owners(symbol text primary key, root_id text not null)");
+            ensureColumn(connection, "cycle_continuations", "base_grid_qty", "text");
             ensureColumn(connection, "value", "text not null default '0'");
             ensureColumn(connection, "fee", "text not null default '0'");
             ensureColumn(connection, "fee_currency", "text not null default 'USDT'");
@@ -1535,16 +1554,20 @@ public class SqliteFillStore implements FillStore {
     }
 
     private void ensureColumn(Connection connection, String column, String definition) throws SQLException {
+        ensureColumn(connection, "fills", column, definition);
+    }
+
+    private void ensureColumn(Connection connection, String table, String column, String definition) throws SQLException {
         Set<String> columns = new HashSet<>();
         try (Statement statement = connection.createStatement();
-             ResultSet rs = statement.executeQuery("pragma table_info(fills)")) {
+             ResultSet rs = statement.executeQuery("pragma table_info(" + table + ")")) {
             while (rs.next()) {
                 columns.add(rs.getString("name"));
             }
         }
         if (!columns.contains(column)) {
             try (Statement statement = connection.createStatement()) {
-                statement.execute("alter table fills add column " + column + " " + definition);
+                statement.execute("alter table " + table + " add column " + column + " " + definition);
             }
         }
     }

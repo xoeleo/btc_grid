@@ -17,7 +17,7 @@ public final class RebalanceWaterExit {
     public static final class Control {
         public long cycleStartMillis;
         public String phase = "RESET";
-        public boolean halfDone;
+        public boolean halfDone; // Kept in the persisted format for older releases.
         public BigDecimal targetAbsQty;
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         public BigDecimal manualReduceQty;
@@ -29,8 +29,9 @@ public final class RebalanceWaterExit {
         public List<String> trackedOrderIds = new ArrayList<>();
     }
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final BigDecimal HALF_RATE = new BigDecimal("0.01");
-    private static final BigDecimal FULL_RATE = new BigDecimal("0.02");
+    static final int FULL_EXIT_PERCENT = 1;
+    private static final BigDecimal FULL_RATE = BigDecimal.valueOf(FULL_EXIT_PERCENT, 2);
+    private static final String FULL_EXIT_LABEL = FULL_EXIT_PERCENT + "% 清仓";
     private final Path path;
     private final RebalanceSettings settings;
     private final InstrumentSpec spec;
@@ -193,38 +194,36 @@ public final class RebalanceWaterExit {
 
     static BigDecimal water(CurrentCycleSummary cycle) {
         if (cycle == null || cycle.cumulativeQty() == null || cycle.cumulativeQty().signum() == 0) return null;
-        return cycle.cumulativeValue().add(cycle.cumulativeFee())
-                .divide(cycle.cumulativeQty(), 16, RoundingMode.HALF_UP);
+        return water(cycle.cumulativeQty(), cycle.cumulativeValue().add(cycle.cumulativeFee()));
+    }
+    private static BigDecimal water(BigDecimal qty, BigDecimal cost) {
+        return cost.divide(qty, 16, RoundingMode.HALF_UP);
     }
     static BigDecimal rate(CurrentCycleSummary cycle, BigDecimal price) {
         BigDecimal water = water(cycle);
         if (water == null) return null;
+        return rate(cycle.cumulativeQty(), water, price);
+    }
+    private static BigDecimal rate(BigDecimal qty, BigDecimal water, BigDecimal price) {
         // Nonpositive break-even means cumulative realised gains already cover the remaining long inventory.
-        if (water.signum() <= 0) return cycle.cumulativeQty().signum() > 0 ? FULL_RATE : FULL_RATE.negate();
+        if (water.signum() <= 0) return qty.signum() > 0 ? FULL_RATE : FULL_RATE.negate();
         return price.subtract(water).divide(water, 16, RoundingMode.HALF_UP)
-                .multiply(BigDecimal.valueOf(cycle.cumulativeQty().signum()));
+                .multiply(BigDecimal.valueOf(qty.signum()));
     }
     private BigDecimal price(MarketSnapshot market) {
         BigDecimal p = market.markPrice().signum() > 0 ? market.markPrice() : market.lastPrice();
         if (p.signum() <= 0) throw new IllegalStateException("Missing water-control market price");
         return p;
     }
-    private boolean profitable(CurrentCycleSummary cycle, BigDecimal price) {
-        return cycle.cumulativeQty().multiply(price).subtract(cycle.cumulativeValue())
-                .subtract(cycle.cumulativeFee()).signum() > 0;
+    private static boolean reachesExit(CurrentCycleSummary cycle, BigDecimal rate) {
+        return rate != null && rate.compareTo(FULL_RATE) >= 0
+                && ("LONG".equals(cycle.entryDirection()) || "SHORT".equals(cycle.entryDirection()));
     }
-    private boolean beyondEntryPrice(CurrentCycleSummary cycle, BigDecimal price) {
-        BigDecimal entry = cycle.startPrice();
-        if (entry == null || entry.signum() <= 0) return false;
-        int change = price.compareTo(entry);
-        return ("LONG".equals(cycle.entryDirection()) && change > 0)
-                || ("SHORT".equals(cycle.entryDirection()) && change < 0);
-    }
-
-    /** Called before applying a grid execution, so a newly profitable fill cannot generate another grid pair. */
+    /** Prevents a fill that reaches the take-profit threshold from generating another grid pair. */
     public void beforeFill(FillEvent fill, MarketSnapshot market) {
         if (frozen()) return;
-        CurrentCycleSummary cycle = summary.apply(price(market));
+        BigDecimal price = price(market);
+        CurrentCycleSummary cycle = summary.apply(price);
         if (cycle == null || cycle.cumulativeQty().signum() == 0) return;
         BigDecimal signed = fill.fillQty().multiply(fill.side() == TradeSide.BUY ? BigDecimal.ONE : BigDecimal.ONE.negate());
         BigDecimal projectedQty = cycle.cumulativeQty().add(signed);
@@ -232,7 +231,8 @@ public final class RebalanceWaterExit {
         BigDecimal value = fill.fillValue() == null ? fill.fillQty().multiply(fill.fillPrice()) : fill.fillValue();
         BigDecimal projectedValue = cycle.cumulativeValue().add(fill.side() == TradeSide.BUY ? value : value.negate());
         BigDecimal fees = cycle.cumulativeFee().add(fill.fee() == null ? BigDecimal.ZERO : fill.fee());
-        if (projectedQty.multiply(price(market)).subtract(projectedValue).subtract(fees).signum() > 0) {
+        BigDecimal projectedWater = water(projectedQty, projectedValue.add(fees));
+        if (reachesExit(cycle, rate(projectedQty, projectedWater, price))) {
             bind(cycle);
             control.phase = "PAUSED";
             registry.snapshot().stream().filter(this::ours).filter(o -> o.status() == OrderStatus.NEW)
@@ -241,7 +241,7 @@ public final class RebalanceWaterExit {
         }
     }
 
-    /** True freezes normal grid logic; false allows a confirmed return below break-even to rebuild the pair. */
+    /** True reserves order management for an exit or adjustment until its orders are reconciled. */
     public boolean poll(MarketSnapshot market, Instant activeStart, boolean finishForRatio) {
         if (activeStart == null) {
             if (frozen()) { message = "动态水位状态待恢复核对，禁止启动新 Cycle"; return true; }
@@ -258,19 +258,15 @@ public final class RebalanceWaterExit {
         if ("MANUAL_ADD".equals(control.phase)) requireAdditionMarket(market);
         if (finishForRatio && !"EXITING".equals(control.phase)) { control.phase = "FINISH_KEEP"; persist(); }
         if ("GRID".equals(control.phase)) {
-            if (!profitable(cycle, price)) return false;
+            if (!reachesExit(cycle, rate(cycle, price))) return false;
             control.phase = "PAUSED"; persist();
-        }
-        BigDecimal currentRate = rate(cycle, price);
-        if (!Set.of("EXITING", "FINISH_KEEP", "RESET", "MANUAL", "MANUAL_ADD").contains(control.phase)
-                && currentRate != null && currentRate.signum() < 0) {
-            control.phase = "RESUMING"; persist();
         }
         List<WorkingOrder> open = exchange.openOrders().stream().filter(this::ours).toList();
         registry.snapshot().stream().filter(this::ours).filter(o -> o.status() == OrderStatus.NEW).forEach(o -> track(o.clientOrderId()));
         open.forEach(o -> track(o.clientOrderId()));
         persist();
-        boolean cancelPending = Set.of("RESUMING", "FINISH_KEEP").contains(control.phase);
+        // Reconcile orders left by an older paused or partial-exit state before releasing the grid.
+        boolean cancelPending = Set.of("PAUSED", "RESET", "RESUMING", "FINISH_KEEP", "HALF").contains(control.phase);
         boolean canceling = false;
         for (WorkingOrder order : open) {
             registry.trackRemote(order);
@@ -292,7 +288,7 @@ public final class RebalanceWaterExit {
                 pending = evidence;
             } else {
                 // Executions are durable before removing terminal evidence. Do not depend on exchange
-                // history retention throughout a long pause; unresolved orders remain tracked.
+                // history retention after reconciliation; unresolved orders remain tracked.
                 control.trackedOrderIds.remove(id);
                 if (id.equals(control.pendingOrderId)) control.pendingOrderId = null;
                 persist();
@@ -322,7 +318,6 @@ public final class RebalanceWaterExit {
             message = cycle.cumulativeQty().signum() == 0 ? "动态水位清仓成交完成，Cycle 结束" : "目标资产比例达到，撤单完成，Cycle 结束并保留仓位";
             return true;
         }
-        currentRate = rate(cycle, price);
         if ("MANUAL".equals(control.phase)) {
             if (control.targetAbsQty == null) {
                 control.targetAbsQty = cycle.cumulativeQty().abs().subtract(control.manualReduceQty).max(BigDecimal.ZERO);
@@ -333,41 +328,16 @@ public final class RebalanceWaterExit {
                 control.phase = "RESET"; control.manualReduceQty = null; control.targetAbsQty = null; persist();
             }
         }
-        if ("RESET".equals(control.phase)) {
-            control.phase = profitable(cycle, price) ? "PAUSED" : "RESUMING"; persist();
-        }
-        if (!Set.of("EXITING", "MANUAL", "MANUAL_ADD").contains(control.phase) && currentRate.signum() < 0) control.phase = "RESUMING";
-        if ("RESUMING".equals(control.phase)) {
-            if (pending != null) { trade.cancel(settings.symbol(), pending.order().clientOrderId()); persist(); return true; }
-            if (currentRate.signum() > 0) { control.phase = "PAUSED"; persist(); }
-            else {
+        if (!Set.of("EXITING", "MANUAL", "MANUAL_ADD").contains(control.phase)) {
+            if (!reachesExit(cycle, rate(cycle, price))) {
                 control.phase = "GRID"; control.halfDone = false; control.pendingOrderId = null;
                 control.targetAbsQty = null; control.trackedOrderIds.clear(); persist();
-                message = "价格回到动态水位，恢复网格；下次盈利波段可再次减半";
+                message = "动态水位订单已核对，继续网格交易";
                 return false;
             }
+            control.phase = "EXITING"; control.targetAbsQty = BigDecimal.ZERO; persist();
         }
         BigDecimal qty = cycle.cumulativeQty().abs();
-        boolean entryPriceSatisfied = beyondEntryPrice(cycle, price);
-        if (entryPriceSatisfied && currentRate.compareTo(FULL_RATE) >= 0
-                && !Set.of("EXITING", "MANUAL", "MANUAL_ADD").contains(control.phase)) {
-            control.phase = "EXITING"; control.targetAbsQty = BigDecimal.ZERO; persist();
-        } else if (entryPriceSatisfied && "PAUSED".equals(control.phase) && !control.halfDone
-                && currentRate.compareTo(HALF_RATE) >= 0) {
-            BigDecimal half = spec.roundQtyDown(qty.divide(new BigDecimal("2")));
-            if (half.compareTo(spec.minOrderQty()) < 0) { message = "动态水位达到 1%，半仓小于最小下单量，继续暂停网格"; return true; }
-            control.phase = "HALF"; control.targetAbsQty = qty.subtract(half); persist();
-        }
-        if ("HALF".equals(control.phase) && qty.compareTo(control.targetAbsQty) <= 0) {
-            if (pending != null) { trade.cancel(settings.symbol(), pending.order().clientOrderId()); return true; }
-            control.phase = "PAUSED"; control.halfDone = true; control.pendingOrderId = null; persist();
-        }
-        if (!Set.of("HALF", "EXITING", "MANUAL", "MANUAL_ADD").contains(control.phase)) {
-            message = "Cycle 已盈利，网格暂停；动态水位 " + water(cycle).stripTrailingZeros().toPlainString()
-                    + (control.halfDone ? "；本次盈利波段已减半，等待 2% 清仓或回到亏损侧恢复" : "；等待 1% 减半、2% 清仓")
-                    + (entryPriceSatisfied ? "" : "；自动触发还需多单现价高于开单价、空单现价低于开单价");
-            return true;
-        }
         boolean adding = "MANUAL_ADD".equals(control.phase);
         BigDecimal remaining = spec.roundQtyDown((adding ? control.targetAbsQty.subtract(qty)
                 : qty.subtract(control.targetAbsQty)).max(BigDecimal.ZERO));
@@ -400,12 +370,13 @@ public final class RebalanceWaterExit {
     }
     private String exitLabel() {
         return "MANUAL_ADD".equals(control.phase) ? "手动加仓 10%"
-                : "MANUAL".equals(control.phase) ? "手动减仓 10%" : "HALF".equals(control.phase) ? "1% 减半" : "2% 清仓";
+                : "MANUAL".equals(control.phase) ? "手动减仓 10%" : FULL_EXIT_LABEL;
     }
     private void bind(CurrentCycleSummary cycle) {
         if (control != null && control.cycleStartMillis == cycle.startedAt().toEpochMilli()) return;
         if (frozen()) throw new IllegalStateException("Unresolved water-control orders belong to another Cycle");
-        control = new Control(); control.cycleStartMillis = cycle.startedAt().toEpochMilli(); persist();
+        control = new Control(); control.cycleStartMillis = cycle.startedAt().toEpochMilli();
+        control.phase = "GRID"; persist();
     }
     private boolean ours(WorkingOrder o) { return settings.symbol().equals(o.symbol()) && RebalanceService.isRebalanceClientOrder(o.clientOrderId()); }
     private void track(String id) { if (!control.trackedOrderIds.contains(id)) control.trackedOrderIds.add(id); }

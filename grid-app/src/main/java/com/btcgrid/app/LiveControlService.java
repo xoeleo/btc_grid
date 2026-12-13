@@ -50,6 +50,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -79,6 +80,7 @@ public class LiveControlService {
     private final StatusStore statusStore;
     private final WorkingOrderRegistry fallbackWorkingOrderRegistry;
     private final WorkingOrderRegistry rebalanceWorkingOrderRegistry = new WorkingOrderRegistry();
+    private final Object rebalanceFillLock = new Object();
     private final FillStore fillStore;
     private final Map<String, String> orderReasonCache = new ConcurrentHashMap<>();
     private final ExecutorService flattenStopExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -138,7 +140,7 @@ public class LiveControlService {
             rebalanceMonitorStore.importLegacyLongBelow(legacySettings, legacyState);
         }
         RebalanceSettings rebalanceSettings = currentRebalanceSettings();
-        if (rebalanceSettings.enabled()) {
+        if (rebalanceSettings.enabled() && !rebalanceStoppedByUser()) {
             startRebalanceRunner(rebalanceSettings);
         }
     }
@@ -430,6 +432,10 @@ public class LiveControlService {
         }
         final String ownedClientOrderId = clientOrderId.trim();
         clientOrderId = ownedClientOrderId;
+
+        if (RebalanceService.isRebalanceClientOrder(ownedClientOrderId)) {
+            return cancelRebalanceOrder(ownedClientOrderId, request.symbol());
+        }
 
         GridLiveRunner runner = activeRunner;
         if (runner != null && runner.isRunning()) {
@@ -738,14 +744,7 @@ public class LiveControlService {
         RebalanceSettings settings = currentRebalanceSettings();
         BigDecimal markPrice = null;
         try {
-            markPrice = new BybitSdkMarketDataGateway(
-                    clientFactory,
-                    settings.category(),
-                    new FourHourIndicatorCalculator(),
-                    baseProperties.strategyConfig().emaLength4h(),
-                    baseProperties.strategyConfig().bollLength4h(),
-                    baseProperties.strategyConfig().bollStdDevMultiplier()
-            ).latestSnapshot(settings.symbol()).markPrice();
+            markPrice = BybitSdkMarketDataGateway.latestQuote(clientFactory, settings.category(), settings.symbol()).markPrice();
         } catch (RuntimeException ignored) {
             // Use latest fill price when live market data is temporarily unavailable.
         }
@@ -875,15 +874,17 @@ public class LiveControlService {
     public Map<String, Object> rebalanceMonitors() {
         Object active = rebalanceMonitorStore.activeCurrentRule().<Object>map(rule -> rule).orElseGet(Map::of);
         Object activeSnapshot = rebalanceMonitorStore.active().<Object>map(rule -> rule).orElseGet(Map::of);
+        RebalanceLiveRunner runner = activeRebalanceRunner;
         return Map.of("ok", true, "configured", rebalanceMonitorStore.configured(),
                 "rules", rebalanceMonitorStore.rules(), "active", active,
-                "activeSnapshot", activeSnapshot);
+                "activeSnapshot", activeSnapshot,
+                "bands", runner != null && runner.isRunning() ? runner.currentMonitorBands() : Map.of());
     }
 
     public synchronized Map<String, Object> saveRebalanceMonitors(List<RebalanceMonitorRule> requested) {
         try {
             List<RebalanceMonitorRule> saved = rebalanceMonitorStore.save(requested);
-            if (activeRebalanceRunner == null || !activeRebalanceRunner.isRunning()) {
+            if ((activeRebalanceRunner == null || !activeRebalanceRunner.isRunning()) && !rebalanceStoppedByUser()) {
                 startRebalanceRunner(currentRebalanceSettings());
             }
             return Map.of("ok", true, "rules", saved,
@@ -894,24 +895,22 @@ public class LiveControlService {
     }
 
     public Map<String, Object> rebalanceState() {
+        String reserveUid = "";
         try {
             RebalanceSettings settings = currentRebalanceSettings();
-            BybitSdkMarketDataGateway marketDataGateway = new BybitSdkMarketDataGateway(
-                    clientFactory,
-                    settings.category(),
-                    new FourHourIndicatorCalculator(),
-                    baseProperties.strategyConfig().emaLength4h(),
-                    baseProperties.strategyConfig().bollLength4h(),
-                    baseProperties.strategyConfig().bollStdDevMultiplier()
-            );
-            var marketSnapshot = marketDataGateway.latestSnapshot(settings.symbol());
-            var accountSnapshot = new BybitSdkAccountGateway(clientFactory).walletSnapshot(
+            var marketSnapshot = BybitSdkMarketDataGateway.latestQuote(clientFactory, settings.category(), settings.symbol());
+            var accounts = new BybitSdkAccountGateway(clientFactory).rebalanceAccounts(
                     settings.accountType(),
                     settings.baseCoin(),
                     settings.quoteCoin(),
                     settings.category(),
                     settings.symbol()
             );
+            reserveUid = accounts.reserveSubaccountUid();
+            var accountSnapshot = accounts.ratio();
+            if (accountSnapshot == null) {
+                throw new IllegalStateException(accounts.reserveIssue());
+            }
             BigDecimal currentRatio = accountSnapshot.totalEquityUsdt().signum() <= 0
                     ? BigDecimal.ZERO
                     : accountSnapshot.baseValue(marketSnapshot.lastPrice()).divide(accountSnapshot.totalEquityUsdt(), 8, java.math.RoundingMode.HALF_UP);
@@ -925,7 +924,7 @@ public class LiveControlService {
                     && !"PREVIEW".equals(savedState.status())
                     && !"STOPPED_BY_USER".equals(savedState.status());
             boolean stoppedByUser = savedState != null && "STOPPED_BY_USER".equals(savedState.status());
-            BigDecimal targetRatio = runningState && savedState.targetRatio() != null
+            BigDecimal targetRatio = (runningState || stoppedByUser) && savedState.targetRatio() != null
                     ? savedState.targetRatio()
                     : rebalanceTargetRatio(settings, marketSnapshot.lastPrice());
             RebalanceState state = new RebalanceState(
@@ -947,15 +946,37 @@ public class LiveControlService {
                     Instant.now(),
                     stoppedByUser ? savedState.message() : (runningState ? savedState.message() : "preview from wallet and position")
             );
-            return rebalanceStatePayload(state);
+            Map<String, Object> result = rebalanceStatePayload(state);
+            if (!reserveUid.isEmpty()) {
+                AccountAssetSnapshot trading = accounts.trading();
+                result.put("reserveSubaccountUid", reserveUid);
+                result.put("mainEquityUsdt", trading.totalEquityUsdt());
+                result.put("reserveEquityUsdt", accountSnapshot.totalEquityUsdt().subtract(trading.totalEquityUsdt()));
+                result.put("mainBaseBalance", trading.baseWalletBalance());
+                result.put("reserveBaseBalance", accountSnapshot.baseWalletBalance().subtract(trading.baseWalletBalance()));
+                result.put("assetSnapshotFresh", true);
+            }
+            return result;
         } catch (RuntimeException e) {
             eventLogger.warn("rebalance.state.preview.failed", Map.of("message", e.getMessage()));
         }
-        return new FileRebalanceStateStore(PathResolver.absolutePath(baseProperties.rebalanceSettings().stateFilePath()))
+        Map<String, Object> result = new FileRebalanceStateStore(PathResolver.absolutePath(baseProperties.rebalanceSettings().stateFilePath()))
                 .load()
                 .map(this::rebalanceStatePayload)
                 .orElseGet(() -> rebalanceStatePayload(RebalanceState.initial(
                         baseProperties.rebalanceSettings().enabled(), baseProperties.rebalanceSettings().symbol())));
+        if (!reserveUid.isEmpty()) result.put("reserveSubaccountUid", reserveUid);
+        result.put("assetSnapshotFresh", false);
+        return result;
+    }
+
+    public BigDecimal rebalanceLastPrice() {
+        RebalanceSettings settings = currentRebalanceSettings();
+        try {
+            return BybitSdkMarketDataGateway.latestQuote(clientFactory, settings.category(), settings.symbol()).lastPrice();
+        } catch (RuntimeException e) {
+            return currentRebalanceState().lastPrice();
+        }
     }
 
     private Map<String, Object> rebalanceStatePayload(RebalanceState state) {
@@ -965,8 +986,15 @@ public class LiveControlService {
         result.put("gridReferencePrice", activeRebalanceRunner == null ? null : activeRebalanceRunner.gridReferencePrice());
         RebalanceCycleContinuation resumed=fillStore.latestContinuation(rebalanceLedgerSymbol(state.symbol()));
         List<FillRecord> active=fillStore.currentCycleFills(rebalanceLedgerSymbol(state.symbol()));
-        if(resumed!=null && !active.isEmpty() && resumed.cycleStartedAt().equals(active.get(0).time()))
-            result.put("continuation",Map.of("endExecutionId",resumed.endExecutionId(),"endedAt",resumed.pausedAt()));
+        if(resumed!=null && !active.isEmpty() && resumed.cycleStartedAt().equals(active.get(0).time())) {
+            Map<String, Object> details = new LinkedHashMap<>();
+            details.put("endExecutionId", resumed.endExecutionId());
+            details.put("endedAt", resumed.pausedAt());
+            details.put("startedAt", resumed.cycleStartedAt());
+            details.put("baseGridQty", resumed.baseGridQty());
+            details.put("targetRatio", resumed.targetRatio());
+            result.put("continuation", details);
+        }
         return result;
     }
 
@@ -1086,6 +1114,13 @@ public class LiveControlService {
         List<FillRecord> openFills = fillStore.currentCycleFills(rebalanceLedgerSymbol(settings.symbol()));
         RebalanceCycleContinuation context = fillStore.latestContinuation(rebalanceLedgerSymbol(settings.symbol()));
         if (context != null && (openFills.isEmpty() || !context.cycleStartedAt().equals(openFills.get(0).time()))) context = null;
+        if (context != null && context.baseGridQty() == null) {
+            FillRecord end = fillStore.cycleEndRecord(context.endExecutionId());
+            BigDecimal qty = continuationBaseGridQty(openFills.get(0), end);
+            context = new RebalanceCycleContinuation(context.endExecutionId(), context.symbol(), context.cycleStartedAt(),
+                    context.pausedAt(), context.resumedAt(), context.referencePrice(), context.targetRatio(),
+                    context.lowPrice(), context.highPrice(), context.targetRearmed(), context.ready(), qty);
+        }
         service.ignoreHistoricalExecutions(fillStore.excludedCycleExecutions(rebalanceLedgerSymbol(settings.symbol())));
         service.configureContinuation(context, value -> {
             if (value.ready()) fillStore.markContinuationReady(value.endExecutionId());
@@ -1321,15 +1356,74 @@ public class LiveControlService {
         if (!settings.enabled()) {
             return Map.of("ok", false, "message", "请先勾选并保存启用再平衡");
         }
-        startRebalanceRunner(settings);
-        boolean resumed = activeRebalanceRunner != null && activeRebalanceRunner.resumeAfterManualCycleExit();
-        return Map.of("ok", true, "message", resumed ? "手动平仓暂停已解除，再平衡监控已启动" : "再平衡监控已启动");
+        boolean wasStopped = rebalanceStoppedByUser();
+        try {
+            if (wasStopped) reconcileStoppedRebalance(settings);
+            startRebalanceRunner(settings);
+            if (activeRebalanceRunner == null || !activeRebalanceRunner.isRunning())
+                return Map.of("ok", false, "message", "再平衡恢复核对未通过，监控保持停止");
+            boolean resumed = activeRebalanceRunner.resumeAfterManualCycleExit();
+            return Map.of("ok", true, "message", resumed ? "手动平仓暂停已解除，再平衡监控已启动" : "再平衡监控已启动");
+        } catch (RuntimeException e) {
+            if (wasStopped) markRebalanceStoppedByUser("恢复核对未通过，保持手动停止");
+            return Map.of("ok", false, "message", String.valueOf(e.getMessage()));
+        }
     }
 
     public synchronized Map<String, Object> stopRebalance() {
-        stopRebalanceRunner();
-        markRebalanceStoppedByUser();
-        return Map.of("ok", true, "message", "再平衡监控已停止，状态已标记为手动停止");
+        RebalanceLiveRunner runner = activeRebalanceRunner;
+        if (runner != null) runner.suspendOrderPlacement();
+        markRebalanceStoppedByUser("监控已停止，正在撤单并核对成交");
+        try {
+            stopRebalanceRunner();
+            reconcileStoppedRebalance(currentRebalanceSettings());
+            markRebalanceStoppedByUser("监控已停止，交易所再平衡挂单已清空");
+            return Map.of("ok", true, "message", "再平衡已停止，交易所挂单已清空，保留当前 Cycle");
+        } catch (RuntimeException e) {
+            String message = "再平衡已停止，撤单或成交待核对：" + e.getMessage();
+            markRebalanceStoppedByUser(message);
+            eventLogger.warn("rebalance.stop.reconciliation.pending", Map.of("message", message));
+            return Map.of("ok", false, "message", message);
+        }
+    }
+
+    private Map<String, Object> cancelRebalanceOrder(String clientOrderId, String requestedSymbol) {
+        RebalanceSettings settings = currentRebalanceSettings();
+        if (requestedSymbol != null && !requestedSymbol.isBlank() && !settings.symbol().equalsIgnoreCase(requestedSymbol))
+            return Map.of("ok", false, "message", "委托标的不属于当前再平衡策略");
+        try {
+            BybitSdkOrderQueryGateway query = new BybitSdkOrderQueryGateway(clientFactory, settings.category());
+            Optional<WorkingOrder> open = query.fetchOpenOrders(settings.symbol()).stream()
+                    .filter(order -> clientOrderId.equals(order.clientOrderId())).findFirst();
+            if (open.isEmpty()) {
+                query.fetchRecentOrders(settings.symbol(), Set.of(clientOrderId)).forEach(rebalanceWorkingOrderRegistry::trackRemote);
+                return Map.of("ok", true, "message", "交易所该委托已无活动挂单");
+            }
+            rebalanceWorkingOrderRegistry.trackRemote(open.get());
+            new BybitSdkTradeGateway(clientFactory, settings.category()).cancel(settings.symbol(), clientOrderId);
+            rebalanceWorkingOrderRegistry.markCancelPending(clientOrderId, Instant.now());
+            return Map.of("ok", true, "message", "再平衡撤单已提交，等待交易所终态");
+        } catch (RuntimeException e) {
+            return Map.of("ok", false, "message", String.valueOf(e.getMessage()));
+        }
+    }
+
+    private void reconcileStoppedRebalance(RebalanceSettings settings) {
+        String symbol = settings.symbol();
+        String ledgerSymbol = rebalanceLedgerSymbol(symbol);
+        List<FillRecord> current = fillStore.currentCycleFills(ledgerSymbol);
+        RebalanceCycleContinuation resumed = fillStore.latestContinuation(ledgerSymbol);
+        Instant start = current.stream().filter(f -> "BUY".equals(f.side()) || "SELL".equals(f.side()))
+                .map(FillRecord::time).max(Instant::compareTo).orElseGet(() -> currentRebalanceState().updatedAt());
+        if (resumed != null && !current.isEmpty() && resumed.cycleStartedAt().equals(current.get(0).time())
+                && resumed.resumedAt().isAfter(start)) start = resumed.resumedAt();
+        Set<String> excluded = fillStore.excludedCycleExecutions(ledgerSymbol);
+        Set<String> recorded = new LinkedHashSet<>(excluded);
+        current.forEach(fill -> recorded.add(fill.executionId()));
+        RebalanceStopOrders.reconcile(symbol, start, rebalanceWorkingOrderRegistry,
+                new BybitSdkOrderQueryGateway(clientFactory, settings.category()),
+                new BybitSdkTradeGateway(clientFactory, settings.category()),
+                fill -> { if (recorded.add(fill.executionId())) recordRebalanceFill(fill, true); });
     }
 
     private FillRecord eligibleCycleEnd(String executionId) {
@@ -1361,6 +1455,50 @@ public class LiveControlService {
         return new RebalancePriceRangeStore(path).load();
     }
 
+    private BigDecimal continuationBaseGridQty(FillRecord first, FillRecord end) {
+        BigDecimal saved = RebalanceService.savedCycleGridQty(end);
+        if (saved == null) saved = RebalanceService.savedCycleGridQty(first);
+        if (saved != null) return saved;
+        // Older monitor Cycles saved the global defaults at the end. Recover the quantity
+        // from the start event for this exact Cycle instead of applying today's defaults.
+        Object startRatio = metadataValue(first, "startRatio");
+        if (startRatio != null) {
+            Path log = PathResolver.absolutePath(baseProperties.runtimeSettings().logFilePath());
+            long firstMillis = first.time().toEpochMilli();
+            BigDecimal ratio = new BigDecimal(startRatio.toString());
+            for (Path candidate : List.of(log, Path.of(log + ".1"))) {
+                if (!Files.isRegularFile(candidate)) continue;
+                try (var lines = Files.lines(candidate)) {
+                    Optional<BigDecimal> qty = lines.filter(line -> line.contains("rebalance.grid.start"))
+                            .map(line -> gridQtyFromStartEvent(line, first, firstMillis, ratio))
+                            .filter(java.util.Objects::nonNull).findFirst();
+                    if (qty.isPresent()) return qty.get();
+                } catch (IOException e) {
+                    eventLogger.warn("rebalance.continuation.start-log.unavailable", Map.of("path", candidate.toString()));
+                }
+            }
+        }
+        throw new IllegalStateException("原 Cycle 缺少可核验的基础单格数量，无法恢复委托");
+    }
+
+    private BigDecimal gridQtyFromStartEvent(String line, FillRecord first, long firstMillis, BigDecimal startRatio) {
+        try {
+            var event = OBJECT_MAPPER.readTree(line);
+            var payload = event.path("payload");
+            var qty = payload.path("baseGridQty");
+            if (Math.abs(event.path("ts").decimalValue().movePointRight(3).longValue() - firstMillis) <= 10_000
+                    && displaySymbol(first.symbol()).equals(payload.path("symbol").asText())
+                    && first.side().equals(payload.path("side").asText())
+                    && payload.path("currentRatio").decimalValue().compareTo(startRatio) == 0
+                    && qty.isNumber() && qty.decimalValue().signum() > 0) {
+                return qty.decimalValue();
+            }
+        } catch (IOException ignored) {
+            // Continue past malformed legacy log lines.
+        }
+        return null;
+    }
+
     private Path continuationRangePath() {
         String configured = System.getProperty("btcgrid.priceRangeConfigFile", "");
         return configured.isBlank()
@@ -1374,19 +1512,28 @@ public class LiveControlService {
         return value;
     }
 
-    private String continuationConfirmation(String executionId,RebalancePriceRangeStore.Range range) {
+    private String continuationConfirmation(String executionId, RebalancePriceRangeStore.Range range, boolean customRange,
+                                            BigDecimal baseGridQty) {
         try {
             String material=executionId+"|"+range.lowPrice().stripTrailingZeros().toPlainString()+"|"
                     +range.highPrice().stripTrailingZeros().toPlainString()+"|"+continuationSettings()+"|"+fillStore.continuationRevision(rebalanceLedgerSymbol(currentRebalanceSettings().symbol()));
+            if (customRange) material += "|custom-range";
+            material += "|" + baseGridQty.stripTrailingZeros().toPlainString();
             return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                     .digest(material.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
     public synchronized Map<String,Object> previewRebalanceContinuation(String executionId) {
+        return previewRebalanceContinuation(executionId, "", "");
+    }
+
+    public synchronized Map<String,Object> previewRebalanceContinuation(String executionId, String lowPrice, String highPrice) {
         try {
             FillRecord end = continuableCycleEnd(executionId);
-            RebalancePriceRangeStore.Range range = continuationRange(end);
+            boolean customRange = !lowPrice.isBlank() || !highPrice.isBlank();
+            RebalancePriceRangeStore.Range range = customRange
+                    ? customContinuationRange(lowPrice, highPrice) : continuationRange(end);
             Object savedSettings = metadataValue(end,"continuationSettings");
             if (savedSettings != null && !OBJECT_MAPPER.readTree(OBJECT_MAPPER.writeValueAsString(savedSettings)).equals(OBJECT_MAPPER.readTree(continuationSettings().toString())))
                 throw new IllegalStateException("网格参数与结束时快照不同，请先恢复原参数");
@@ -1399,7 +1546,8 @@ public class LiveControlService {
                 throw new IllegalStateException("当前行情尚未就绪，请等待新快照");
             List<FillRecord> selected=fillStore.cycleFills(executionId);
             if(selected.isEmpty())throw new IllegalStateException("原 Cycle 成交不完整");
-            Map<String,Object> quote=activeRebalanceRunner.previewEndedCycle(selected,end);
+            BigDecimal baseGridQty = continuationBaseGridQty(selected.get(0), end);
+            Map<String,Object> quote=activeRebalanceRunner.previewEndedCycle(selected, end, baseGridQty);
             BigDecimal currentPrice=(BigDecimal)quote.get("currentPrice");
             Map<String,Object> result = new LinkedHashMap<>();
             result.put("endTime",end.time());result.put("startedAt",selected.get(0).time());
@@ -1407,13 +1555,15 @@ public class LiveControlService {
             result.put("ok",true); result.put("executionId",end.executionId());
             result.put("referencePrice",end.price()); result.put("currentPrice",currentPrice);
             result.put("priceDifference",currentPrice.subtract(end.price()));
-            result.put("confirmation",continuationConfirmation(executionId,range));
+            result.put("baseGridQty", baseGridQty);
+            result.put("confirmation",continuationConfirmation(executionId,range,customRange,baseGridQty));
             result.put("range",range); result.put("canContinue",range.lowPrice().compareTo(currentPrice)<=0
                     && range.highPrice().compareTo(currentPrice)>=0);
             result.put("message",Boolean.TRUE.equals(result.get("canContinue"))
                     ? "将以结束价为参考，按当前价差恢复挂单；原成交、费用、盈亏继续累计"
                     : "当前价格不在续跑区间内，未恢复、未下单");
-            result.put("rangeSource",metadataValue(end,"continuationRange")==null
+            result.put("rangeSource", customRange ? "用户为本次续跑指定的区间"
+                    : metadataValue(end,"continuationRange")==null
                     ? "旧记录未保存区间，使用当前已保存波段区间" : "Cycle 结束时保存的区间");
             result.put("settingsSource",savedSettings==null
                     ? "旧记录未保存参数，使用当前已保存网格参数" : "与 Cycle 结束时的网格参数一致");
@@ -1423,8 +1573,21 @@ public class LiveControlService {
         }
     }
 
+    private RebalancePriceRangeStore.Range customContinuationRange(String lowPrice, String highPrice) {
+        try {
+            return new RebalancePriceRangeStore.Range(new BigDecimal(lowPrice.trim()), new BigDecimal(highPrice.trim()));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("请填写有效的续跑最低价和最高价");
+        }
+    }
+
     public synchronized Map<String,Object> continueRebalanceCycle(String executionId,String confirmation) {
-        Map<String,Object> preview = previewRebalanceContinuation(executionId);
+        return continueRebalanceCycle(executionId, confirmation, "", "");
+    }
+
+    public synchronized Map<String,Object> continueRebalanceCycle(String executionId, String confirmation,
+                                                                  String lowPrice, String highPrice) {
+        Map<String,Object> preview = previewRebalanceContinuation(executionId, lowPrice, highPrice);
         if (!Boolean.TRUE.equals(preview.get("ok"))) return preview;
         if (!Boolean.TRUE.equals(preview.get("canContinue"))) {
             Map<String,Object> rejected = new LinkedHashMap<>(preview); rejected.put("ok",false); return rejected;
@@ -1440,7 +1603,7 @@ public class LiveControlService {
             if (target == null) throw new IllegalStateException("缺少原 Cycle 目标比例");
             RebalanceCycleContinuation context = new RebalanceCycleContinuation(executionId,end.symbol(),
                     fills.get(0).time(),end.time(),Instant.now(),end.price(),new BigDecimal(target.toString()),
-                    range.lowPrice(),range.highPrice(),false,false);
+                    range.lowPrice(),range.highPrice(),false,false,(BigDecimal) preview.get("baseGridQty"));
             activeRebalanceRunner.continueEndedCycle(fills,end,context,() -> {
                 fillStore.continueCycle(context);
                 activeRebalanceRunner.ignoreHistoricalExecutions(fillStore.excludedCycleExecutions(end.symbol()));
@@ -1487,15 +1650,24 @@ public class LiveControlService {
         }
     }
 
-    private void markRebalanceStoppedByUser() {
+    private boolean rebalanceStoppedByUser() {
+        return "STOPPED_BY_USER".equals(currentRebalanceState().status());
+    }
+
+    private void markRebalanceStoppedByUser(String message) {
         RebalanceSettings settings = currentRebalanceSettings();
         FileRebalanceStateStore stateStore = new FileRebalanceStateStore(PathResolver.absolutePath(settings.stateFilePath()));
         RebalanceState previous = stateStore.load().orElse(RebalanceState.initial(settings.enabled(), settings.symbol()));
+        String symbol = rebalanceLedgerSymbol(settings.symbol());
+        List<FillRecord> current = fillStore.currentCycleFills(symbol);
+        RebalanceCycleContinuation resumed = fillStore.latestContinuation(symbol);
+        BigDecimal targetRatio = resumed != null && !current.isEmpty() && resumed.cycleStartedAt().equals(current.get(0).time())
+                ? resumed.targetRatio() : previous.targetRatio();
         stateStore.save(new RebalanceState(
                 settings.enabled(),
                 settings.symbol(),
                 "STOPPED_BY_USER",
-                previous.targetRatio(),
+                targetRatio,
                 previous.currentRatio(),
                 previous.baseBalance(),
                 previous.contractPositionQty(),
@@ -1503,16 +1675,17 @@ public class LiveControlService {
                 previous.totalEquityUsdt(),
                 previous.lastPrice(),
                 previous.activeSide(),
-                previous.activeClientOrderId(),
+                null,
                 previous.activeOrderCreatedAt(),
-                previous.activeOrder(),
+                null,
                 previous.ratioSamples(),
-                Instant.now(),
-                "user stopped rebalance monitor"
+                "STOPPED_BY_USER".equals(previous.status()) ? previous.updatedAt() : Instant.now(),
+                message
         ));
     }
 
     private String applyRebalanceRuntime(RebalanceConfigRequest config) {
+        if (rebalanceStoppedByUser()) return "再平衡配置已保存，保持手动停止";
         if (config.enabled()) {
             stopRebalanceRunner();
             startRebalanceRunner(currentRebalanceSettings());
@@ -1896,6 +2069,16 @@ public class LiveControlService {
     }
 
     private void recordRebalanceFill(FillEvent fillEvent) {
+        recordRebalanceFill(fillEvent, false);
+    }
+
+    private void recordRebalanceFill(FillEvent fillEvent, boolean stoppedRecovery) {
+        synchronized (rebalanceFillLock) {
+            recordRebalanceFillLocked(fillEvent, stoppedRecovery);
+        }
+    }
+
+    private void recordRebalanceFillLocked(FillEvent fillEvent, boolean stoppedRecovery) {
         if (fillEvent == null || fillEvent.symbol() == null || !RebalanceService.isRebalanceClientOrder(fillEvent.clientOrderId())) {
             return;
         }
@@ -1922,6 +2105,15 @@ public class LiveControlService {
         if (RebalanceManualAdjustment.isManualOrder(fillEvent.clientOrderId())
                 || (activeRebalanceRunner != null && activeRebalanceRunner.isManualAdjustmentOrder(fillEvent.clientOrderId()))) {
             configJson = RebalanceManualAdjustment.markMetadata(configJson);
+        }
+        if (stoppedRecovery) {
+            try {
+                var metadata = configJson == null ? OBJECT_MAPPER.createObjectNode()
+                        : (com.fasterxml.jackson.databind.node.ObjectNode) OBJECT_MAPPER.readTree(configJson);
+                configJson = metadata.put("stoppedRecovery", true).toString();
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("停止后补记成交的元数据无效", e);
+            }
         }
         fillStore.save(new FillRecord(
                 fillEvent.fillTime(),
@@ -1951,6 +2143,9 @@ public class LiveControlService {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("startRatio", state.currentRatio());
         meta.put("targetRatio", state.targetRatio());
+        BigDecimal baseGridQty = rebalanceMonitorStore.active().map(RebalanceMonitorRule::gridQty)
+                .orElseGet(() -> activeRebalanceRunner == null ? null : activeRebalanceRunner.activeBaseGridQty());
+        if (baseGridQty != null) meta.put("cycleBaseGridQty", baseGridQty);
         try {
             return OBJECT_MAPPER.writeValueAsString(meta);
         } catch (JsonProcessingException e) {
@@ -2149,6 +2344,11 @@ public class LiveControlService {
         meta.put("endReason", reason == null ? "" : reason);
         meta.put("endReasonLabel", endReasonLabel(reason));
         meta.put("continuationSettings",continuationSettings());
+        RebalanceCycleContinuation resumed = fillStore.latestContinuation(first.symbol());
+        BigDecimal baseGridQty = resumed != null && resumed.cycleStartedAt().equals(first.time())
+                ? resumed.baseGridQty() : RebalanceService.savedCycleGridQty(first);
+        if (baseGridQty == null) baseGridQty = rebalanceMonitorStore.active().map(RebalanceMonitorRule::gridQty).orElse(null);
+        if (baseGridQty != null) meta.put("cycleBaseGridQty", baseGridQty);
         try {
             Path rangePath = continuationRangePath();
             if (Files.isRegularFile(rangePath)) meta.put("continuationRange",new RebalancePriceRangeStore(rangePath).load());

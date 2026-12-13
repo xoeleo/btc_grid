@@ -21,12 +21,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
 public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
 
     private static final int PAGE_LIMIT = 50;
+    private static final String EXCLUDED_FROM_DEFAULT_HISTORY = "Cancelled,Rejected,Deactivated";
+    private static final int MAX_INDIVIDUAL_EXECUTION_QUERIES = 4;
     /**
      * Bybit's execution-history retention and query window vary by account and
      * category. Seven days is the conservative bound used by this adapter.
@@ -65,25 +68,51 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
             return List.of();
         }
         BybitApiTradeRestClient client = clientFactory.createTradeRestClient();
-        Map<String, WorkingOrder> result = new LinkedHashMap<>();
+        List<WorkingOrder> result = new ArrayList<>();
         for (String clientOrderId : clientOrderIds) {
             if (clientOrderId == null || clientOrderId.isBlank()) {
                 continue;
             }
-            List<JsonNode> rows = fetchPages(cursor -> TradeOrderRequest.builder()
-                            .category(BybitSdkMapper.toCategory(category))
-                            .symbol(symbol)
-                            .orderLinkId(clientOrderId)
-                            .limit(PAGE_LIMIT)
-                            .cursor(cursor)
-                            .build(),
-                    client::getOrderHistory,
-                    "order history for " + clientOrderId);
-            for (WorkingOrder order : workingOrders(rows, symbol, clientOrderIds, "order history for " + clientOrderId)) {
-                result.putIfAbsent(order.clientOrderId(), order);
-            }
+            findRecentOrder(client, symbol, clientOrderId).ifPresent(row -> result.addAll(
+                    workingOrders(List.of(row), symbol, Set.of(clientOrderId), "order history for " + clientOrderId)
+            ));
         }
-        return new ArrayList<>(result.values());
+        return result;
+    }
+
+    /** Returns the exchange row for a specific order, including fields needed by strict exit reconciliation. */
+    public Optional<JsonNode> findRecentOrder(String symbol, String clientOrderId) {
+        if (clientOrderId == null || clientOrderId.isBlank()) {
+            return Optional.empty();
+        }
+        return findRecentOrder(clientFactory.createTradeRestClient(), symbol, clientOrderId);
+    }
+
+    private Optional<JsonNode> findRecentOrder(BybitApiTradeRestClient client, String symbol, String clientOrderId) {
+        Function<String, TradeOrderRequest> request = cursor -> TradeOrderRequest.builder()
+                .category(BybitSdkMapper.toCategory(category))
+                .symbol(symbol)
+                .orderLinkId(clientOrderId)
+                .limit(PAGE_LIMIT)
+                .cursor(cursor)
+                .build();
+        String operation = "order history for " + clientOrderId;
+        // Preserve filled and partially filled orders, which the Cancelled filter can omit.
+        Optional<JsonNode> order = clientFactory.queryOrderHistory(() -> matchingOrder(
+                fetchPages(request, client::getOrderHistory, operation), symbol, clientOrderId
+        ));
+        return order.or(() -> clientFactory.queryOrderHistory(() -> matchingOrder(
+                fetchPages(request, page -> clientFactory.fetchFilteredOrderHistory(page, EXCLUDED_FROM_DEFAULT_HISTORY),
+                        operation + " (" + EXCLUDED_FROM_DEFAULT_HISTORY + ")"),
+                symbol, clientOrderId
+        )));
+    }
+
+    private Optional<JsonNode> matchingOrder(List<JsonNode> rows, String symbol, String clientOrderId) {
+        return rows.stream()
+                .filter(row -> clientOrderId.equals(row.path("orderLinkId").asText())
+                        && symbol.equalsIgnoreCase(row.path("symbol").asText()))
+                .findFirst();
     }
 
     private List<WorkingOrder> workingOrders(
@@ -134,7 +163,11 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
             }
             return BigDecimal.ZERO;
         }
-        return decimalOrZero(raw.asText());
+        BigDecimal quantity = decimalOrZero(raw.asText());
+        if (quantity.signum() < 0) {
+            throw new IllegalStateException("Bybit " + operation + " order " + clientOrderId + " has negative cumExecQty");
+        }
+        return quantity;
     }
 
     @Override
@@ -165,6 +198,23 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
             Instant startInclusive,
             Instant endInclusive
     ) {
+        return fetchExecutions(symbol, clientOrderIds, startInclusive, endInclusive, false);
+    }
+
+    @Override
+    public List<FillEvent> fetchExecutionsForOrders(
+            String symbol, Set<String> clientOrderIds, Instant startInclusive, Instant endInclusive
+    ) {
+        if (clientOrderIds == null || clientOrderIds.isEmpty()) {
+            return List.of();
+        }
+        return fetchExecutions(symbol, clientOrderIds, startInclusive, endInclusive,
+                clientOrderIds.size() > MAX_INDIVIDUAL_EXECUTION_QUERIES);
+    }
+
+    private List<FillEvent> fetchExecutions(
+            String symbol, Set<String> clientOrderIds, Instant startInclusive, Instant endInclusive, boolean queryBySymbol
+    ) {
         validateExecutionRange(startInclusive, endInclusive);
         // null means an intentional whole-symbol query. An empty set means
         // there are no target strategy orders and must never broaden into a
@@ -174,7 +224,7 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
         }
         BybitApiTradeRestClient client = clientFactory.createTradeRestClient();
         Map<String, FillEvent> result = new LinkedHashMap<>();
-        List<String> targetIds = clientOrderIds == null
+        List<String> targetIds = clientOrderIds == null || queryBySymbol
                 ? Collections.singletonList(null)
                 : clientOrderIds.stream().filter(id -> id != null && !id.isBlank()).toList();
         for (String targetId : targetIds) {
@@ -190,6 +240,9 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
                     client::getTradeHistory,
                     targetId == null ? "execution history" : "execution history for " + targetId);
             for (JsonNode node : rows) {
+                if (queryBySymbol && !clientOrderIds.contains(node.path("orderLinkId").asText(""))) {
+                    continue;
+                }
                 FillEvent parsed = parseExecution(node, symbol, targetId == null ? "execution history" : "execution history for " + targetId);
                 String clientOrderId = parsed.clientOrderId();
                 if (clientOrderIds != null && (clientOrderId.isBlank() || !clientOrderIds.contains(clientOrderId))) {
@@ -359,7 +412,11 @@ public class BybitSdkOrderQueryGateway implements BybitOrderQueryGateway {
         String code = retCode.asText();
         if (!"0".equals(code)) {
             String message = root.path("retMsg").asText("unknown error");
-            throw new IllegalStateException("Bybit " + operation + " failed: retCode=" + code + ", retMsg=" + message);
+            String error = "Bybit " + operation + " failed: retCode=" + code + ", retMsg=" + message;
+            if ("10006".equals(code)) {
+                throw new BybitRateLimitException(error);
+            }
+            throw new IllegalStateException(error);
         }
         JsonNode result = root.get("result");
         if (result == null || !result.isObject()) {

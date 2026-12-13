@@ -21,9 +21,13 @@ class RebalanceContinuationTest {
     final Instant endTime=Instant.now().minusSeconds(600);
 
     FillRecord fill(Instant time,String side,String id,String order,String qty,String cumulative,String value){
+        return fill(time, side, id, order, qty, cumulative, value,
+                "{\"targetRatio\":1,\"cycleBaseGridQty\":0.01,\"endReason\":\"目标资产比例达到，撤单完成，Cycle 结束并保留仓位\"}");
+    }
+
+    FillRecord fill(Instant time,String side,String id,String order,String qty,String cumulative,String value,String metadata){
         return new FillRecord(time,SYMBOL,side,n(qty),n("100"),n(qty).multiply(n("100")),n("0.01"),"USDT",
-                n(cumulative),n(value),n("0.02"),n(cumulative),n("100"),Z,Z,Z,order,id,
-                "{\"targetRatio\":1,\"endReason\":\"目标资产比例达到，撤单完成，Cycle 结束并保留仓位\"}");
+                n(cumulative),n(value),n("0.02"),n(cumulative),n("100"),Z,Z,Z,order,id,metadata);
     }
     FillRecord initial(){return fill(start,"BUY","initial","RBAL_BTCUSDT_I_old","0.1","0.1","10");}
     FillRecord end(){return fill(endTime,"CYCLE_END","ended","CYCLE_END_RBAL_old","0","0.1","10");}
@@ -138,6 +142,17 @@ class RebalanceContinuationTest {
         assertEquals(2,ledger.snapshot().consecutiveBuyFills());assertEquals(0,ledger.snapshot().consecutiveSellFills());
     }
 
+    @Test void resumedGridUsesSavedQuantityAndTargetInsteadOfTheCurrentDefaults() {
+        Fixture fixture = new Fixture();
+        RebalanceCycleContinuation saved = new RebalanceCycleContinuation("ended", SYMBOL, start, endTime,
+                Instant.now(), n("100"), n("1.1"), n("80"), n("200"), false, false, n("0.003"));
+        fixture.service.continueEndedCycle(List.of(initial()), end(), saved, () -> {}, () -> {});
+        assertEquals(n("0.003"), fixture.service.activeBaseGridQty());
+        var state = new FileRebalanceStateStore(Path.of(fixture.settings.stateFilePath())).load().orElseThrow();
+        assertEquals(n("1.1"), state.targetRatio());
+        assertTrue(fixture.orders.stream().anyMatch(order -> order.qty().compareTo(n("0.003")) == 0));
+    }
+
     @Test void staleQuotesAndAccountsCannotCommitContinuation(){
         Fixture f=new Fixture();AtomicBoolean committed=new AtomicBoolean();
         f.market.stale=true;
@@ -145,6 +160,19 @@ class RebalanceContinuationTest {
         f.market.stale=false;f.staleAccount=true;
         assertThrows(IllegalStateException.class,()->f.service.continueEndedCycle(List.of(initial()),end(),context(),()->committed.set(true),()->{}));
         assertFalse(committed.get());assertTrue(f.orders.isEmpty());
+    }
+
+    @Test void resumedExecutionSharesOneQuoteForRangeAndGridPlanningWithoutCandles() {
+        Fixture f = new Fixture();
+        f.service.continueEndedCycle(List.of(initial()), end(), context(), () -> {}, () -> {});
+        OrderIntent buy = f.orders.stream().filter(o -> o.side() == TradeSide.BUY).findFirst().orElseThrow();
+        f.market.quoteCalls = 0;
+        AtomicBoolean recorded = new AtomicBoolean();
+        assertTrue(f.service.onExecution(new FillEvent("fresh-fill", "BTCUSDT", buy.clientOrderId(), TradeSide.BUY,
+                buy.qty(), buy.price(), Instant.now()), "test", () -> recorded.set(true)));
+        assertTrue(recorded.get());
+        assertEquals(0, f.market.snapshotCalls);
+        assertEquals(1, f.market.quoteCalls);
     }
     @Test void leavingRangeAfterContinuationDoesNotAddOrdersOrCloseCycle(){
         Fixture f=new Fixture();f.service.continueEndedCycle(List.of(initial()),end(),context(),()->{},()->{});
@@ -157,23 +185,7 @@ class RebalanceContinuationTest {
         Fixture f=new Fixture();SqliteFillStore store=closedStore();
         store.save(fill(endTime.plusSeconds(1),"BUY","other-init","RBAL_BTCUSDT_I_other","0.03","0.03","3"));
         store.save(fill(endTime.plusSeconds(2),"CYCLE_END","other-end","CYCLE_END_other","0","0.03","3"));
-        RuntimeSettings runtime=new RuntimeSettings(Duration.ofSeconds(15),false,dir.resolve("state.json").toString(),
-                dir.resolve("events.log").toString(),dir.resolve("status.json").toString(),dir.resolve("fills.sqlite").toString(),
-                false,"127.0.0.1",0,1,1);
-        GridProperties properties=new GridProperties(null,f.settings,new BybitSdkConfig("","",false,false,true,false,5000),runtime,new Properties());
-        LiveControlService control=new LiveControlService(properties,null,null,null,null,new HashSet<>(),new RuntimeStatusProvider("",null,null,null,null,null){@Override public RuntimeStatusSnapshot snapshot(){return null;}},f.logger,
-                new AlertService(f.logger),new FileStateStore(dir.resolve("state.json")),x->{},new WorkingOrderRegistry(),store);
-        RebalanceLiveRunner stub=new RebalanceLiveRunner(f.service,null,new WorkingOrderRegistry(),f.logger,new AlertService(f.logger),Duration.ofSeconds(15)){
-            @Override public boolean isRunning(){return true;}
-            @Override public void assertContinuationReady(){}
-            @Override public void continueEndedCycle(List<FillRecord> fills,FillRecord end,RebalanceCycleContinuation c,Runnable commit){
-                f.service.continueEndedCycle(fills,end,c,commit,()->{});
-            }
-        };
-        var field=LiveControlService.class.getDeclaredField("activeRebalanceRunner");field.setAccessible(true);field.set(control,stub);
-        f.service.configureContinuation(null,c->{if(c.ready())store.markContinuationReady(c.endExecutionId());if(c.targetRearmed())store.rearmContinuationTarget(c.endExecutionId());});
-        new FileRebalanceStateStore(Path.of(f.settings.stateFilePath())).save(new RebalanceState(true,"BTCUSDT","IDLE",BigDecimal.ONE,
-                BigDecimal.ONE,n("0.9"),n("0.1"),BigDecimal.ONE,n("110"),n("110"),null,null,null,null,List.of(BigDecimal.ONE),Instant.now(),""));
+        LiveControlService control = continuationController(f, store);
         RebalancePriceRangeStore range=new RebalancePriceRangeStore(dir.resolve("rebalance-price-range.properties"));
         range.save(new RebalancePriceRangeStore.Range(n("80"),n("200")));
         Map<String,Object> preview=control.previewRebalanceContinuation("ended");
@@ -191,6 +203,68 @@ class RebalanceContinuationTest {
         assertEquals(1,store.cycleFills("other-end").size());
         assertTrue(store.currentCycleFills(SYMBOL).stream().noneMatch(fill->fill.executionId().equals("other-init")));
         assertEquals(false,control.continueRebalanceCycle("ended",preview.get("confirmation").toString()).get("ok"));
+    }
+
+    @Test void customContinuationRangeReplacesTheSavedRangeOnlyForTheConfirmedContinuation() throws Exception {
+        Fixture f = new Fixture();
+        SqliteFillStore store = new SqliteFillStore(dir.resolve("fills.sqlite"));
+        store.save(initial());
+        FillRecord archived = fill(endTime, "CYCLE_END", "ended", "CYCLE_END_RBAL_old", "0", "0.1", "10",
+                """
+                {"targetRatio":1,"endReason":"目标资产比例达到，撤单完成，Cycle 结束并保留仓位",
+                 "continuationRange":{"lowPrice":120,"highPrice":200}}
+                """);
+        store.save(archived);
+        LiveControlService control = continuationController(f, store);
+        RebalancePriceRangeStore globalStore = new RebalancePriceRangeStore(dir.resolve("rebalance-price-range.properties"));
+        var globalRange = globalStore.save(new RebalancePriceRangeStore.Range(n("80"), n("200")));
+        var customRange = new RebalancePriceRangeStore.Range(n("90"), n("119"));
+
+        assertEquals(false, control.previewRebalanceContinuation("ended").get("canContinue"));
+        assertEquals(false, control.previewRebalanceContinuation("ended", "90", "").get("ok"));
+        assertEquals(false, control.previewRebalanceContinuation("ended", "120", "119").get("ok"));
+        Map<String, Object> preview = control.previewRebalanceContinuation("ended", "90", "119");
+        assertEquals(true, preview.get("canContinue"), preview.toString());
+        assertEquals(customRange, preview.get("range"));
+        String confirmation = preview.get("confirmation").toString();
+        assertEquals(false, control.continueRebalanceCycle("ended", confirmation, "91", "119").get("ok"));
+        f.market.price = n("120");
+        assertEquals(false, control.continueRebalanceCycle("ended", confirmation, "90", "119").get("ok"));
+        assertTrue(f.orders.isEmpty());
+        assertNull(store.latestContinuation(SYMBOL));
+
+        f.market.price = n("110");
+        var result = control.continueRebalanceCycle("ended", confirmation, "90", "119");
+        assertEquals(true, result.get("ok"), result.toString());
+        assertEquals(2, f.orders.size());
+        assertTrue(f.orders.stream().noneMatch(OrderIntent::isMarket));
+        RebalanceCycleContinuation continuation = store.latestContinuation(SYMBOL);
+        assertEquals(customRange.lowPrice(), continuation.lowPrice());
+        assertEquals(customRange.highPrice(), continuation.highPrice());
+        assertEquals(n("0.01"), continuation.baseGridQty());
+        assertEquals(archived.configJson(), store.cycleEndRecord("ended").configJson());
+        assertEquals(globalRange, globalStore.load());
+    }
+
+    private LiveControlService continuationController(Fixture f, SqliteFillStore store) throws Exception {
+        RuntimeSettings runtime=new RuntimeSettings(Duration.ofSeconds(15),false,dir.resolve("state.json").toString(),
+                dir.resolve("events.log").toString(),dir.resolve("status.json").toString(),dir.resolve("fills.sqlite").toString(),
+                false,"127.0.0.1",0,1,1);
+        GridProperties properties=new GridProperties(null,f.settings,new BybitSdkConfig("","",false,false,true,false,5000),runtime,new Properties());
+        LiveControlService control=new LiveControlService(properties,null,null,null,null,new HashSet<>(),new RuntimeStatusProvider("",null,null,null,null,null){@Override public RuntimeStatusSnapshot snapshot(){return null;}},f.logger,
+                new AlertService(f.logger),new FileStateStore(dir.resolve("state.json")),x->{},new WorkingOrderRegistry(),store);
+        RebalanceLiveRunner stub=new RebalanceLiveRunner(f.service,null,new WorkingOrderRegistry(),f.logger,new AlertService(f.logger),Duration.ofSeconds(15)){
+            @Override public boolean isRunning(){return true;}
+            @Override public void assertContinuationReady(){}
+            @Override public void continueEndedCycle(List<FillRecord> fills,FillRecord end,RebalanceCycleContinuation c,Runnable commit){
+                f.service.continueEndedCycle(fills,end,c,commit,()->{});
+            }
+        };
+        var field=LiveControlService.class.getDeclaredField("activeRebalanceRunner");field.setAccessible(true);field.set(control,stub);
+        f.service.configureContinuation(null,c->{if(c.ready())store.markContinuationReady(c.endExecutionId());if(c.targetRearmed())store.rearmContinuationTarget(c.endExecutionId());});
+        new FileRebalanceStateStore(Path.of(f.settings.stateFilePath())).save(new RebalanceState(true,"BTCUSDT","IDLE",BigDecimal.ONE,
+                BigDecimal.ONE,n("0.9"),n("0.1"),BigDecimal.ONE,n("110"),n("110"),null,null,null,null,List.of(BigDecimal.ONE),Instant.now(),""));
+        return control;
     }
 
     @Test void idleStreamHeartbeatAllowsContinuationButDisconnectAndStaleHeartbeatBlock() throws Exception {
@@ -238,8 +312,11 @@ class RebalanceContinuationTest {
     }
     static class Market extends BybitSdkMarketDataGateway {
         BigDecimal price=n("110"); boolean stale;
+        int snapshotCalls, quoteCalls;
         Market(){super(null,ProductCategory.LINEAR,(IndicatorCalculator)null,20,20,n("2"));}
         public InstrumentSpec loadInstrumentSpec(String s){return new InstrumentSpec(s,n("0.001"),n("0.001"),n("0.1"),n("0.1"));}
-        public MarketSnapshot latestSnapshot(String s){Instant now=stale?Instant.now().minusSeconds(60):Instant.now();return new MarketSnapshot(s,now,price,new IndicatorSnapshot(now,price,price,price,price));}
+        public MarketSnapshot latestSnapshot(String s){snapshotCalls++;Instant now=quoteTime();return new MarketSnapshot(s,now,price,new IndicatorSnapshot(now,price,price,price,price));}
+        public MarketQuote latestQuote(String s){quoteCalls++;return new MarketQuote(quoteTime(),price,price);}
+        private Instant quoteTime(){return stale?Instant.now().minusSeconds(60):Instant.now();}
     }
 }

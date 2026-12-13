@@ -96,10 +96,13 @@ class RebalanceProfitExitTest {
     }
     @Test void manualCloseFreezesImmediatelyUsesOppositeQuoteAndWaitsForConfirmedFill() throws Exception {
         Fixture f = new Fixture(); f.pnl = d("-1000"); f.qty = d("-0.05");
-        f.exit.armManual(START);
+        Files.delete(f.path);
+        f.recreate();
+        Instant submittedAt = START.minusMillis(39);
+        f.exit.armManual(submittedAt);
         assertTrue(f.exit.frozen());
         f.recreate();
-        assertTrue(f.poll());
+        assertTrue(f.exit.poll(f.market(), submittedAt));
         OrderIntent intent = f.submitted.get(0);
         assertEquals(TradeSide.BUY, intent.side());
         assertEquals(d("83000.1"), intent.price());
@@ -117,8 +120,39 @@ class RebalanceProfitExitTest {
         assertFalse(f.exit.armed());
     }
 
+    @Test void manualCloseRemainsBoundToTheLedgerSeenAtTheClick() throws Exception {
+        Fixture f = new Fixture();
+        Files.delete(f.path);
+        f.recreate();
+        f.exit.armManual(START.minusMillis(39));
+        f.ledgerStart = START.plusSeconds(1);
+
+        assertTrue(f.exit.poll(f.market(), f.ledgerStart));
+        assertTrue(f.submitted.isEmpty());
+    }
+
+    @Test void manualCloseCancelsAnOpenOrderBeforeCompletingAnAlreadyFlatCycle() throws Exception {
+        Fixture f = new Fixture();
+        f.qty = BigDecimal.ZERO;
+        WorkingOrder open = f.order("RBAL_grid", OrderStatus.NEW, d("0.005"), d("90000"));
+        f.open.add(open);
+        f.exit.armManual(START.minusMillis(39));
+
+        assertTrue(f.poll());
+        assertEquals(List.of(open.clientOrderId()), f.canceled);
+        assertFalse(f.exit.complete());
+        f.open.clear();
+        f.evidence.put(open.clientOrderId(), new RebalanceProfitExit.Evidence(
+                open.withStatus(OrderStatus.CANCELED, Instant.now(), "remote"), BigDecimal.ZERO, List.of()));
+
+        assertTrue(f.poll());
+        assertTrue(f.exit.complete());
+        assertTrue(f.submitted.isEmpty());
+    }
+
     static class Fixture {
         final Path path;
+        Instant ledgerStart = START;
         BigDecimal qty = d("-0.375"), value = d("-31211.8003"), fees = d("37.99978399"), pnl = d("5");
         boolean failSubmit;
         final List<OrderIntent> submitted = new ArrayList<>();
@@ -155,7 +189,7 @@ class RebalanceProfitExitTest {
                     }, new EventLogger() { public void info(String t, Map<String,Object> p) {} public void warn(String t, Map<String,Object> p) {} public void error(String t, Map<String,Object> p) {} });
         }
         CurrentCycleSummary cycle() {
-            Map<String,Object> data = new HashMap<>(); data.put("symbol", "RBAL:BTCUSDT"); data.put("startedAt", START.toString());
+            Map<String,Object> data = new HashMap<>(); data.put("symbol", "RBAL:BTCUSDT"); data.put("startedAt", ledgerStart.toString());
             data.put("cumulativeQty", qty); data.put("cumulativeValue", value); data.put("cumulativeFee", fees); data.put("markPricePnl", pnl);
             return JSON.convertValue(data, CurrentCycleSummary.class);
         }

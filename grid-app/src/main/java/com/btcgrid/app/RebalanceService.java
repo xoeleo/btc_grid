@@ -61,8 +61,10 @@ public class RebalanceService {
     private final Consumer<String> cycleEndObserver;
     private final GridOrderPlanner orderPlanner;
     private final RebalanceFillNotifier fillNotifier;
+    private final RebalanceMonitorBands monitorBands;
 
     private RebalanceState state;
+    private BigDecimal previousReserveBaseBalance;
     private GridStrategyEngine rebalanceEngine;
     private StrategyLedger rebalanceLedger;
     private LiveCommandExecutor rebalanceCommandExecutor;
@@ -73,6 +75,8 @@ public class RebalanceService {
     private RebalanceWaterExit waterExit;
     private RebalanceMonitorStore monitorStore;
     private RebalanceMonitorRule activeMonitorRule;
+    private boolean orderPlacementSuspended;
+    private BigDecimal restoredBaseGridQty;
     private RebalanceCycleContinuation continuation;
     private Consumer<RebalanceCycleContinuation> continuationWriter;
     private boolean continuationRecoveryFailed;
@@ -145,6 +149,7 @@ public class RebalanceService {
     ) {
         this.settings = settings;
         this.marketDataGateway = marketDataGateway;
+        this.monitorBands = new RebalanceMonitorBands(marketDataGateway, eventLogger);
         this.accountGateway = accountGateway;
         this.tradeGateway = tradeGateway;
         this.workingOrderRegistry = workingOrderRegistry;
@@ -194,6 +199,10 @@ public class RebalanceService {
         this.activeMonitorRule = store.active().orElse(null);
     }
 
+    Map<RebalanceMonitorRule.Interval, RebalanceMonitorBands.Band> currentMonitorBands() {
+        return monitorBands.current(Instant.now());
+    }
+
     public synchronized void configureContinuation(RebalanceCycleContinuation value,
             Consumer<RebalanceCycleContinuation> writer) {
         continuation = value;
@@ -201,6 +210,14 @@ public class RebalanceService {
     }
 
     public synchronized RebalanceCycleContinuation continuation() { return continuation; }
+
+    public synchronized void suspendOrderPlacement() {
+        orderPlacementSuspended = true;
+    }
+
+    public synchronized BigDecimal activeBaseGridQty() {
+        return state.activeSide() == null ? null : cycleBaseGridQty(state.activeSide());
+    }
 
     /** No initial-position order: restore the original ledger and recover its pair. */
     public synchronized void continueEndedCycle(List<FillRecord> fills, FillRecord end,
@@ -214,12 +231,14 @@ public class RebalanceService {
                 || !fills.get(0).time().equals(context.cycleStartedAt())
                 || end.price().compareTo(context.referencePrice()) != 0)
             throw new IllegalStateException("原 Cycle 的持仓或结束价证据不完整");
-        MarketSnapshot market = marketDataGateway.latestSnapshot(settings.symbol());
-        AccountAssetSnapshot account = accountGateway.walletSnapshot(settings.accountType(), settings.baseCoin(),
+        MarketSnapshot market = latestCycleQuote();
+        BybitAccountGateway.RebalanceAccounts accounts = accountGateway.rebalanceAccounts(settings.accountType(), settings.baseCoin(),
                 settings.quoteCoin(), settings.category(), settings.symbol());
+        AccountAssetSnapshot account = accounts.trading();
         Instant now = Instant.now();
         if (!fresh(market.timestamp(),now) || !fresh(account.timestamp(),now)
-                || account.totalEquityUsdt().signum() <= 0)
+                || account.totalEquityUsdt().signum() <= 0
+                || accounts.ratio() == null || accounts.ratio().totalEquityUsdt().signum() <= 0)
             throw new IllegalStateException("行情或账户快照过期，无法续跑");
         if (!context.contains(market.lastPrice()))
             throw new IllegalStateException("当前价格不在续跑区间内，未恢复、未下单");
@@ -273,7 +292,7 @@ public class RebalanceService {
             throw new IllegalStateException("没有运行中的 Cycle");
         if (profitExit != null && profitExit.armed())
             throw new IllegalStateException("当前 Cycle 已有平仓指令，请等待完成");
-        BigDecimal qty = waterExit.requestManualReduction(marketDataGateway.latestSnapshot(settings.symbol()));
+        BigDecimal qty = waterExit.requestManualReduction(latestCycleQuote());
         eventLogger.info("rebalance.water.manual-reduce", Map.of("qty", qty, "cycleStartedAt", activeCycleStartedAt.toString()));
         save(stateWith("GRID_ACTIVE", waterExit.message()));
         return qty;
@@ -288,7 +307,7 @@ public class RebalanceService {
             throw new IllegalStateException("没有运行中的 Cycle");
         if (profitExit != null && profitExit.armed())
             throw new IllegalStateException("当前 Cycle 已有平仓指令，请等待完成");
-        BigDecimal qty = waterExit.requestManualAddition(marketDataGateway.latestSnapshot(settings.symbol()));
+        BigDecimal qty = waterExit.requestManualAddition(latestCycleQuote());
         eventLogger.info("rebalance.water.manual-add", Map.of("qty", qty, "cycleStartedAt", activeCycleStartedAt.toString()));
         save(stateWith("GRID_ACTIVE", waterExit.message()));
         return qty;
@@ -304,6 +323,7 @@ public class RebalanceService {
     }
 
     public synchronized void onPoll() {
+        if (orderPlacementSuspended) return;
         if (!settings.enabled()) {
             save(stateWith("DISABLED", "rebalance disabled"));
             return;
@@ -313,22 +333,34 @@ public class RebalanceService {
             return;
         }
         try {
-            MarketSnapshot marketSnapshot = marketDataGateway.latestSnapshot(settings.symbol());
-            AccountAssetSnapshot accountSnapshot = accountGateway.walletSnapshot(
+            boolean refreshIndicators = canRefreshIndicators();
+            List<RebalanceMonitorRule> idleMonitorRules = null;
+            if (refreshIndicators && monitorStore != null && monitorStore.configured()) {
+                idleMonitorRules = monitorStore.rules();
+                // Combined rules load the requested periods separately from the latest price.
+                refreshIndicators = idleMonitorRules.stream().noneMatch(rule -> rule.enabled() && rule.bollinger() != null);
+            }
+            MarketSnapshot marketSnapshot = refreshIndicators
+                    ? marketDataGateway.latestSnapshot(settings.symbol())
+                    : latestCycleQuote();
+            BybitAccountGateway.RebalanceAccounts accounts = accountGateway.rebalanceAccounts(
                     settings.accountType(),
                     settings.baseCoin(),
                     settings.quoteCoin(),
                     settings.category(),
                     settings.symbol()
             );
+            AccountAssetSnapshot accountSnapshot = accounts.ratio();
             if (continuation != null && (!fresh(marketSnapshot.timestamp(),Instant.now())
-                    || !fresh(accountSnapshot.timestamp(),Instant.now()))) {
+                    || !fresh(accounts.trading().timestamp(),Instant.now()))) {
                 save(stateWith("GRID_ACTIVE","续跑行情或账户快照过期，暂停挂单")); return;
             }
             if (continuation != null && rebalanceCycleActive() && !continuation.contains(marketSnapshot.lastPrice())) {
                 cancelActiveOrder("continuation price outside saved range");
-                save(stateForSnapshot("GRID_ACTIVE",marketSnapshot,accountSnapshot,state.targetRatio(),
-                        state.currentRatio(),state.ratioSamples(),"续跑价格超出保存区间，暂停挂单"));
+                String message = "续跑价格超出保存区间，暂停挂单";
+                save(accountSnapshot == null ? stateWith("GRID_ACTIVE", message)
+                        : stateForSnapshot("GRID_ACTIVE", marketSnapshot, accountSnapshot, state.targetRatio(),
+                                state.currentRatio(), state.ratioSamples(), message));
                 return;
             }
             if (profitExit != null && profitExit.poll(marketSnapshot, activeCycleStartedAt)) {
@@ -339,10 +371,23 @@ public class RebalanceService {
                     rebalanceLedger = null;
                     rebalanceCommandExecutor = null;
                     activeCycleStartedAt = null;
+                    continuation = null;
+                    restoredBaseGridQty = null;
                     clearActiveMonitorRule();
                 }
                 if (profitExit.complete() && activeMonitorRule != null) clearActiveMonitorRule();
                 save(stateWith(profitExit.complete() || !rebalanceCycleActive() ? "IDLE" : "GRID_ACTIVE", profitExit.message()));
+                return;
+            }
+            if (accountSnapshot == null) {
+                previousReserveBaseBalance = null;
+                boolean active = rebalanceCycleActive();
+                if (active && pollWaterExit(marketSnapshot, null, state.targetRatio(), state.currentRatio(),
+                        state.ratioSamples(), rebalanceGridFlat(cycleEntrySide()))) {
+                    return;
+                }
+                save(stateWith(active ? "GRID_ACTIVE" : "WAITING",
+                        "子账户资产待核对，暂停比例触发：" + accounts.reserveIssue()));
                 return;
             }
             BigDecimal price = marketSnapshot.lastPrice();
@@ -353,10 +398,23 @@ public class RebalanceService {
             }
             BigDecimal rawRatio = accountSnapshot.baseValue(price).divide(totalEquity, 8, RoundingMode.HALF_UP);
             boolean abruptAssetChange = abruptAssetChange(accountSnapshot);
-            List<BigDecimal> samples = abruptAssetChange ? List.of(rawRatio) : nextSamples(rawRatio);
+            boolean reserveChanged = false;
+            boolean reserveConfigured = !accounts.reserveSubaccountUid().isEmpty();
+            if (reserveConfigured) {
+                BigDecimal reserveBaseBalance = accountSnapshot.baseWalletBalance().subtract(accounts.trading().baseWalletBalance());
+                reserveChanged = previousReserveBaseBalance == null || previousReserveBaseBalance.compareTo(reserveBaseBalance) != 0;
+                previousReserveBaseBalance = reserveBaseBalance;
+            }
+            List<BigDecimal> samples = abruptAssetChange || reserveChanged ? List.of(rawRatio) : nextSamples(rawRatio);
             int requiredSamples = Math.max(1, settings.confirmationSamples());
-            if (abruptAssetChange || samples.size() < requiredSamples) {
-                save(stateForSnapshot("WAITING", marketSnapshot, accountSnapshot, targetRatio(price, false), rawRatio, samples,
+            if (abruptAssetChange || reserveChanged || samples.size() < requiredSamples) {
+                boolean active = reserveConfigured && rebalanceCycleActive();
+                BigDecimal target = active ? lockedCycleTargetRatio(state.targetRatio()) : targetRatio(price, false);
+                if (active && pollWaterExit(marketSnapshot, accountSnapshot, target, rawRatio, samples,
+                        rebalanceGridFlat(cycleEntrySide()))) {
+                    return;
+                }
+                save(stateForSnapshot(active ? "GRID_ACTIVE" : "WAITING", marketSnapshot, accountSnapshot, target, rawRatio, samples,
                         abruptAssetChange
                                 ? "asset snapshot changed abruptly; waiting for confirmation samples"
                                 : "waiting for ratio confirmation samples"));
@@ -378,21 +436,7 @@ public class RebalanceService {
                 boolean reached = !flat && (continuation == null || continuation.targetRearmed())
                         && !(profitExit != null && profitExit.armed())
                         && targetReached(currentRatio, lockedTargetRatio, cycleSide);
-                String previousWaterPhase = waterExit == null ? null : waterExit.phase();
-                boolean waterBlocked = waterExit != null && waterExit.poll(marketSnapshot, activeCycleStartedAt, reached || flat);
-                if (waterExit != null && !waterExit.phase().equals(previousWaterPhase)) {
-                    eventLogger.info("rebalance.water.phase", Map.of("from", previousWaterPhase,
-                            "to", waterExit.phase(), "message", waterExit.message()));
-                }
-                if (waterBlocked) {
-                    if (waterExit.complete()) {
-                        stopRebalanceGrid(waterExit.message());
-                        save(stateForSnapshot("IDLE", marketSnapshot, accountSnapshot, lockedTargetRatio, currentRatio, samples,
-                                waterExit.message()));
-                    } else {
-                        save(stateForSnapshot("GRID_ACTIVE", marketSnapshot, accountSnapshot, lockedTargetRatio, currentRatio, samples,
-                                waterExit.message()));
-                    }
+                if (pollWaterExit(marketSnapshot, accountSnapshot, lockedTargetRatio, currentRatio, samples, reached || flat)) {
                     return;
                 }
                 if (reached || flat) {
@@ -425,16 +469,40 @@ public class RebalanceService {
                             currentRatio, samples, "monitor waiting for Cycle and orders to become idle"));
                     return;
                 }
-                RebalanceMonitorRule selected = monitorStore.rules().stream()
-                        .filter(rule -> rule.matches(price, currentRatio))
-                        .findFirst().orElse(null);
+                List<RebalanceMonitorRule> rules = idleMonitorRules == null ? monitorStore.rules() : idleMonitorRules;
+                RebalanceMonitorRule selected = null;
+                boolean waitingForBands = false;
+                for (RebalanceMonitorRule rule : rules) {
+                    if (!rule.matchesPriceAndRatio(price, currentRatio)) continue;
+                    var condition = rule.bollinger();
+                    if (condition != null) {
+                        var band = monitorBands.load(settings.symbol(), condition.interval(), marketSnapshot.timestamp());
+                        if (band == null || !fresh(marketSnapshot.timestamp(), Instant.now())) {
+                            waitingForBands = true;
+                            continue;
+                        }
+                        if (!condition.matches(price, band)) continue;
+                    }
+                    selected = rule;
+                    break;
+                }
                 if (selected == null) {
+                    // Load bands for the dashboard even while the fixed price or ratio prevents entry.
+                    rules.stream().filter(RebalanceMonitorRule::enabled)
+                            .map(RebalanceMonitorRule::bollinger).filter(java.util.Objects::nonNull)
+                            .map(RebalanceMonitorRule.BollingerCondition::interval).distinct()
+                            .forEach(interval -> monitorBands.load(settings.symbol(), interval, marketSnapshot.timestamp()));
                     save(stateForSnapshot("IDLE", marketSnapshot, accountSnapshot, BigDecimal.ZERO,
-                            currentRatio, samples, "monitor waiting for an enabled price and ratio condition"));
+                            currentRatio, samples, waitingForBands ? "等待布林带数据或最新价格"
+                                    : "monitor waiting for an enabled price and ratio condition"));
+                    return;
+                }
+                if (!monitorStore.activate(rules, selected)) {
+                    save(stateForSnapshot("IDLE", marketSnapshot, accountSnapshot, BigDecimal.ZERO,
+                            currentRatio, samples, "监控配置已更新，等待下次判定"));
                     return;
                 }
                 activeMonitorRule = selected;
-                monitorStore.setActive(selected);
                 startRebalanceGrid(marketSnapshot, accountSnapshot, selected.side(),
                         selected.gridQty().multiply(selected.initialSteps()),
                         selected.targetRatio(), currentRatio, samples);
@@ -522,7 +590,7 @@ public class RebalanceService {
             BigDecimal targetBaseQty = totalEquity.multiply(targetRatio).divide(price, 8, RoundingMode.HALF_UP);
             BigDecimal rawQty = targetBaseQty.subtract(accountSnapshot.netBaseQty()).abs();
             if (settings.category() == ProductCategory.SPOT && side == TradeSide.SELL) {
-                rawQty = rawQty.min(accountSnapshot.baseWalletBalance().max(BigDecimal.ZERO));
+                rawQty = rawQty.min(accounts.trading().baseWalletBalance().max(BigDecimal.ZERO));
             }
             if (rawQty.signum() <= 0) {
                 save(stateForSnapshot("WAITING", marketSnapshot, accountSnapshot, targetRatio, currentRatio, samples,
@@ -538,6 +606,24 @@ public class RebalanceService {
             ));
             save(stateWith("ERROR", e.getMessage()));
         }
+    }
+
+    private boolean pollWaterExit(MarketSnapshot market, AccountAssetSnapshot account, BigDecimal target,
+                                  BigDecimal ratio, List<BigDecimal> samples, boolean finishCycle) {
+        if (waterExit == null) return false;
+        String previousPhase = waterExit.phase();
+        boolean blocked = waterExit.poll(market, activeCycleStartedAt, finishCycle);
+        if (!waterExit.phase().equals(previousPhase)) {
+            eventLogger.info("rebalance.water.phase", Map.of("from", previousPhase,
+                    "to", waterExit.phase(), "message", waterExit.message()));
+        }
+        if (!blocked) return false;
+        String message = waterExit.message();
+        boolean complete = waterExit.complete();
+        if (complete) stopRebalanceGrid(message);
+        String status = complete ? "IDLE" : "GRID_ACTIVE";
+        save(account == null ? stateWith(status, message) : stateForSnapshot(status, market, account, target, ratio, samples, message));
+        return true;
     }
 
     public synchronized void restoreActiveCycle(List<FillRecord> fills, List<WorkingOrder> openOrders) {
@@ -565,6 +651,9 @@ public class RebalanceService {
         TradeSide entrySide = tradingFills.isEmpty()
                 ? (netQty.signum() < 0 ? TradeSide.SELL : TradeSide.BUY)
                 : ("SELL".equals(tradingFills.get(0).side()) ? TradeSide.SELL : TradeSide.BUY);
+        if (!tradingFills.isEmpty()) {
+            restoredBaseGridQty = savedCycleGridQty(tradingFills.get(0));
+        }
         for (FillRecord fill : tradingFills) {
             fillNotifier.accept(new FillEvent(fill.executionId(), fill.symbol(), fill.clientOrderId(),
                     TradeSide.valueOf(fill.side()), fill.qty(), fill.price(), fill.time()),
@@ -646,9 +735,20 @@ public class RebalanceService {
         return state.targetRatio();
     }
 
-    public synchronized Map<String,Object> previewEndedCycle(List<FillRecord> fills,FillRecord end) {
+    static BigDecimal savedCycleGridQty(FillRecord fill) {
+        if (fill == null || fill.configJson() == null || fill.configJson().isBlank()) return null;
+        try {
+            JsonNode value = OBJECT_MAPPER.readTree(fill.configJson()).path("cycleBaseGridQty");
+            if (value.isNumber() && value.decimalValue().signum() > 0) return value.decimalValue();
+        } catch (java.io.IOException ignored) {
+            // Legacy records may not contain JSON.
+        }
+        return null;
+    }
+
+    public synchronized Map<String,Object> previewEndedCycle(List<FillRecord> fills, FillRecord end, BigDecimal baseGridQty) {
         if(settings.category()!=ProductCategory.LINEAR)throw new IllegalStateException("历史 Cycle 续跑预览当前仅支持 USDT 合约");
-        MarketSnapshot market=marketDataGateway.latestSnapshot(settings.symbol());
+        MarketSnapshot market = latestCycleQuote();
         AccountAssetSnapshot account=accountGateway.walletSnapshot(settings.accountType(),settings.baseCoin(),settings.quoteCoin(),settings.category(),settings.symbol());
         if(!fresh(market.timestamp(),Instant.now()) || !fresh(account.timestamp(),Instant.now()))
             throw new IllegalStateException("行情或账户快照过期，请等待更新");
@@ -667,7 +767,8 @@ public class RebalanceService {
         var rounding=new com.btcgrid.strategy.model.QuantityRoundingState(buyCarry,sellCarry);
         GridOrderPlanner planner=new GridOrderPlanner(new ClientOrderIdFactory("PREVIEW"),BigDecimal.ONE,
                 (m,l,p,q)->false,(m,l,p,q)->false,s->com.btcgrid.strategy.model.ProfitSizingState.empty(),s->rounding);
-        var pair=planner.planPairedOrders(gridConfig(end.cumulativeQty().signum()>0?TradeSide.BUY:TradeSide.SELL,settings.maxInitialSteps()),
+        TradeSide side = end.cumulativeQty().signum() > 0 ? TradeSide.BUY : TradeSide.SELL;
+        var pair=planner.planPairedOrders(gridConfig(side, settings.maxInitialSteps(), baseGridQty),
                 instrumentSpec,market,ledger,end.price(),null,false,"continuation-preview");
         List<OrderIntent> orders=new ArrayList<>();
         if(pair!=null){if(pair.buyOrder()!=null)orders.add(pair.buyOrder());if(pair.sellOrder()!=null)orders.add(pair.sellOrder());}
@@ -707,6 +808,10 @@ public class RebalanceService {
             ));
             return false;
         }
+        if (orderPlacementSuspended) {
+            if (afterLedgerApplied != null) afterLedgerApplied.run();
+            return true;
+        }
         latestTradingExecutionId = fillEvent.executionId();
         discardPendingRequote();
         workingOrderRegistry.markFilled(fillEvent.clientOrderId(), fillEvent.fillTime() == null ? Instant.now() : fillEvent.fillTime());
@@ -728,30 +833,28 @@ public class RebalanceService {
         BigDecimal notificationBaseQty = cycleBaseGridQty(cycleSide == null ? fillEvent.side() : cycleSide);
         MarketSnapshot fillMarketSnapshot = null;
         boolean manualAdjustment = isManualAdjustmentOrder(fillEvent.clientOrderId());
-        boolean outsideContinuationRange = false;
-        if (continuation != null) {
+        boolean correction = isAccountingOnlyCorrectionOrder(fillEvent.clientOrderId());
+        boolean engineReady = rebalanceEngine != null && rebalanceLedger != null && rebalanceCommandExecutor != null;
+        boolean profitFrozen = profitExit != null && profitExit.frozen();
+        boolean waterAccountingOnly = manualAdjustment || (waterExit != null && waterExit.frozen())
+                || (continuation != null && (!continuation.ready() || continuationRecoveryFailed));
+        if (!waterAccountingOnly && !profitFrozen && (continuation != null || waterExit != null || (engineReady && !correction))) {
             try {
-                MarketSnapshot observed = marketDataGateway.latestSnapshot(settings.symbol());
-                outsideContinuationRange = !continuation.ready() || continuationRecoveryFailed
-                        || !fresh(observed.timestamp(),Instant.now()) || !continuation.contains(observed.lastPrice());
-            }
-            catch (RuntimeException ignored) { outsideContinuationRange = true; }
-        }
-        boolean waterAccountingOnly = manualAdjustment || outsideContinuationRange || (waterExit != null && waterExit.frozen());
-        if (waterExit != null && !waterAccountingOnly && !(profitExit != null && profitExit.frozen())) {
-            try {
-                fillMarketSnapshot = marketDataGateway.latestSnapshot(settings.symbol());
-                waterExit.beforeFill(fillEvent, fillMarketSnapshot);
-                waterAccountingOnly = waterExit.frozen();
-                if (waterAccountingOnly) eventLogger.info("rebalance.water.fill-freeze", Map.of("executionId", fillEvent.executionId()));
+                fillMarketSnapshot = latestCycleQuote();
+                waterAccountingOnly = continuation != null && (!fresh(fillMarketSnapshot.timestamp(), Instant.now())
+                        || !continuation.contains(fillMarketSnapshot.lastPrice()));
+                if (waterExit != null && !waterAccountingOnly) {
+                    waterExit.beforeFill(fillEvent, fillMarketSnapshot);
+                    waterAccountingOnly = waterExit.frozen();
+                    if (waterAccountingOnly) eventLogger.info("rebalance.water.fill-freeze", Map.of("executionId", fillEvent.executionId()));
+                }
             } catch (RuntimeException e) {
                 // Execution accounting must succeed even when a market/evidence request fails.
                 waterAccountingOnly = true;
-                eventLogger.warn("rebalance.water.fill-check.failed", Map.of("message", String.valueOf(e.getMessage())));
+                eventLogger.warn("rebalance.fill.market-check.failed", Map.of("message", String.valueOf(e.getMessage())));
             }
         }
-        if ((isAccountingOnlyCorrectionOrder(fillEvent.clientOrderId())
-                || (profitExit != null && profitExit.frozen()) || waterAccountingOnly) && rebalanceLedger != null) {
+        if ((correction || profitFrozen || waterAccountingOnly) && rebalanceLedger != null) {
             StrategyLedgerSnapshot reference = manualAdjustment ? rebalanceLedger.snapshot() : null;
             rebalanceLedger.applyFill(fillEvent);
             if (reference != null && rebalanceLedger.snapshot().netQty().signum() != 0) {
@@ -771,8 +874,8 @@ public class RebalanceService {
                     "side", fillEvent.side().name(),
                     "qty", fillEvent.fillQty()
             ));
-        } else if (rebalanceEngine != null && rebalanceLedger != null && rebalanceCommandExecutor != null) {
-            MarketSnapshot marketSnapshot = marketDataGateway.latestSnapshot(settings.symbol());
+        } else if (engineReady) {
+            MarketSnapshot marketSnapshot = fillMarketSnapshot;
             List<StrategyCommand> commands = rebalanceEngine.onFill(fillEvent, marketSnapshot,
                     () -> recordAndNotifyFill(fillEvent, notificationBaseQty, afterLedgerApplied, marketSnapshot));
             fillObserved = true;
@@ -829,19 +932,33 @@ public class RebalanceService {
             return null;
         }
         try {
-            MarketSnapshot market = marketSnapshot == null
-                    ? marketDataGateway.latestSnapshot(settings.symbol()) : marketSnapshot;
-            if (market == null || market.markPrice() == null || market.markPrice().signum() <= 0) {
+            var quote = marketSnapshot == null ? marketDataGateway.latestQuote(settings.symbol()) : null;
+            BigDecimal markPrice = marketSnapshot == null
+                    ? (quote == null ? null : quote.markPrice())
+                    : marketSnapshot.markPrice();
+            if (markPrice == null || markPrice.signum() <= 0) {
                 return null;
             }
-            return cycleSummary.apply(market.markPrice());
+            return cycleSummary.apply(markPrice);
         } catch (RuntimeException e) {
             eventLogger.warn("rebalance.feishu.cycle-pnl.unavailable", Map.of("reason", e.getClass().getSimpleName()));
             return null;
         }
     }
 
+    private MarketSnapshot latestCycleQuote() {
+        var quote = marketDataGateway.latestQuote(settings.symbol());
+        return new MarketSnapshot(settings.symbol(), quote.timestamp(), quote.lastPrice(), quote.markPrice(), null);
+    }
+
+    private boolean canRefreshIndicators() {
+        return activeCycleStartedAt == null && idleForMonitorStart()
+                && (waterExit == null || !waterExit.frozen())
+                && (profitExit == null || !profitExit.armed() || profitExit.complete());
+    }
+
     public synchronized boolean onOrderUpdate(String symbol, String clientOrderId, OrderStatus status, Instant updatedAt) {
+        if (orderPlacementSuspended) return false;
         if (!isRebalanceClientOrder(clientOrderId) || !settings.symbol().equalsIgnoreCase(symbol)) {
             return false;
         }
@@ -950,6 +1067,7 @@ public class RebalanceService {
             BigDecimal currentRatio,
             List<BigDecimal> samples
     ) {
+        restoredBaseGridQty = null;
         BigDecimal effectiveSteps = effectiveInitialSteps(rawQty, side);
         if (effectiveSteps.signum() <= 0) {
             save(stateForSnapshot("WAITING", marketSnapshot, accountSnapshot, targetRatio, currentRatio, samples,
@@ -1033,8 +1151,11 @@ public class RebalanceService {
     }
 
     private GridStrategyConfig gridConfig(TradeSide side, BigDecimal effectiveInitialSteps) {
+        return gridConfig(side, effectiveInitialSteps, cycleBaseGridQty(side));
+    }
+
+    private GridStrategyConfig gridConfig(TradeSide side, BigDecimal effectiveInitialSteps, BigDecimal baseGridQty) {
         EntryDirection entryDirection = side == TradeSide.BUY ? EntryDirection.LONG_ONLY : EntryDirection.SHORT_ONLY;
-        BigDecimal baseGridQty = cycleBaseGridQty(side);
         BigDecimal maxOrderQty = isAutoCycleMode()
                 ? settings.maxOrderQty().max(baseGridQty.multiply(effectiveInitialSteps))
                 : settings.maxOrderQty();
@@ -1075,7 +1196,9 @@ public class RebalanceService {
     }
 
     private BigDecimal cycleBaseGridQty(TradeSide side) {
+        if (continuation != null && continuation.baseGridQty() != null) return continuation.baseGridQty();
         if (activeMonitorRule != null) return activeMonitorRule.gridQty();
+        if (restoredBaseGridQty != null) return restoredBaseGridQty;
         if (settings.mode() == RebalanceMode.AUTO_CYCLE
                 || settings.mode() == RebalanceMode.AUTO_LONG_BELOW) {
             return settings.autoBaseGridQty();
@@ -1177,6 +1300,7 @@ public class RebalanceService {
     }
 
     private BigDecimal lockedCycleTargetRatio(BigDecimal fallbackTargetRatio) {
+        if (continuation != null) return continuation.targetRatio();
         if (activeMonitorRule != null) return currentMonitorTargetRatio();
         if (state == null || state.targetRatio() == null || state.targetRatio().signum() <= 0) {
             return fallbackTargetRatio;
@@ -1192,6 +1316,7 @@ public class RebalanceService {
         rebalanceCommandExecutor = null;
         activeCycleStartedAt = null;
         continuation = null;
+        restoredBaseGridQty = null;
         discardPendingRequote();
         clearActiveMonitorRule();
     }

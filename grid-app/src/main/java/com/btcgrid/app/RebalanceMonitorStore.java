@@ -85,6 +85,12 @@ public final class RebalanceMonitorStore {
 
     public void setActive(RebalanceMonitorRule rule) { write(activePath, rule); }
 
+    synchronized boolean activate(List<RebalanceMonitorRule> evaluated, RebalanceMonitorRule selected) {
+        if (!rules().equals(evaluated)) return false;
+        setActive(selected);
+        return true;
+    }
+
     public void clearActive() {
         try { Files.deleteIfExists(activePath); }
         catch (IOException e) { throw new IllegalStateException("清除当前 Cycle 监控配置失败", e); }

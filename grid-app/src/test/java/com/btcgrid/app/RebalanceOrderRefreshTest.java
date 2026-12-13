@@ -18,11 +18,18 @@ class RebalanceOrderRefreshTest {
         volatile List<FillEvent> fills=List.of();
         volatile List<WorkingOrder> open=List.of();
         volatile boolean fail;
+        volatile boolean rateLimited;
         final AtomicInteger calls=new AtomicInteger();
+        final AtomicReference<Set<String>> queriedIds=new AtomicReference<>(Set.of());
         public List<WorkingOrder> fetchOpenOrders(String symbol){return open;}
         public List<FillEvent> fetchRecentExecutions(String symbol,Set<String> ids){return fills;}
         public List<FillEvent> fetchExecutions(String symbol,Set<String> ids,Instant from,Instant to){
-            calls.incrementAndGet();if(fail)throw new IllegalStateException("query unavailable");return fills;
+            queriedIds.set(Set.copyOf(ids));
+            calls.incrementAndGet();
+            if (rateLimited) {
+                throw new BybitRateLimitException("retCode=10006");
+            }
+            if(fail)throw new IllegalStateException("query unavailable");return fills;
         }
     }
     RebalanceLiveRunner runner(RebalanceRequoteTest f,RebalanceService s,Query query)throws Exception {
@@ -42,6 +49,15 @@ class RebalanceOrderRefreshTest {
         long deadline=System.nanoTime()+Duration.ofSeconds(4).toNanos();
         while(!condition.getAsBoolean() && System.nanoTime()<deadline)Thread.sleep(10);
         assertTrue(condition.getAsBoolean());
+    }
+
+    private void runPeriodicExecutionReconciliation(RebalanceLiveRunner runner) throws Exception {
+        var schedulerField = RebalanceLiveRunner.class.getDeclaredField("scheduler");
+        schedulerField.setAccessible(true);
+        var scheduler = (java.util.concurrent.ScheduledExecutorService) schedulerField.get(runner);
+        var reconcile = RebalanceLiveRunner.class.getDeclaredMethod("reconcileMissingExecutions");
+        reconcile.setAccessible(true);
+        scheduler.submit(() -> reconcile.invoke(runner)).get(4, java.util.concurrent.TimeUnit.SECONDS);
     }
     @Test void terminalBeforeExecutionWaitsForEvidenceThenReplacesWithoutPeriodicPoll()throws Exception {
         var f=fixture();var s=f.service();s.restoreActiveCycle(List.of(f.fill()),f.widePair());var q=new Query();
@@ -72,6 +88,71 @@ class RebalanceOrderRefreshTest {
             r.onOrderUpdate(update("RBAL_BTCUSDT_BUY",OrderStatus.CANCELED,"0"));
             r.onOrderUpdate(update("RBAL_BTCUSDT_SELL",OrderStatus.CANCELED,"0"));await(()->q.calls.get()>0);
             Thread.sleep(350);assertTrue(f.orders.isEmpty());
+        }
+    }
+
+    @Test
+    void rateLimitedTerminalHistoryDefersReplacementAndRetriesAfterCooldown() throws Exception {
+        var f = fixture();
+        var service = f.service();
+        service.restoreActiveCycle(List.of(f.fill()), f.widePair());
+        service.onPoll();
+        var query = new Query();
+        query.rateLimited = true;
+        try (var runner = runner(f, service, query)) {
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_BUY", OrderStatus.CANCELED, "0"));
+            await(() -> query.calls.get() == 1);
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_SELL", OrderStatus.CANCELED, "0"));
+            Thread.sleep(400);
+            assertEquals(1, query.calls.get());
+            assertTrue(f.orders.isEmpty());
+
+            query.rateLimited = false;
+            await(() -> f.registry.snapshot().stream().filter(o -> o.status() == OrderStatus.NEW).count() == 2);
+            assertEquals(2, query.calls.get());
+        }
+    }
+
+    @Test
+    void backgroundRateLimitAlsoDefersTerminalHistoryRequests() throws Exception {
+        var f = fixture();
+        var service = f.service();
+        service.restoreActiveCycle(List.of(f.fill()), f.widePair());
+        service.onPoll();
+        var query = new Query();
+        query.rateLimited = true;
+        try (var runner = runner(f, service, query)) {
+            runPeriodicExecutionReconciliation(runner);
+            assertEquals(1, query.calls.get());
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_BUY", OrderStatus.CANCELED, "0"));
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_SELL", OrderStatus.CANCELED, "0"));
+            runPeriodicExecutionReconciliation(runner);
+            Thread.sleep(400);
+            assertEquals(1, query.calls.get());
+            assertTrue(f.orders.isEmpty());
+        }
+    }
+
+    @Test
+    void periodicHistorySkipsOnlyOrdersWithVerifiedTerminalEvidence() throws Exception {
+        var f = fixture();
+        var service = f.service();
+        service.restoreActiveCycle(List.of(f.fill()), f.widePair());
+        service.onPoll();
+        var query = new Query();
+        try (var runner = runner(f, service, query)) {
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_BUY", OrderStatus.CANCELED, "0"));
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_SELL", OrderStatus.CANCELED, "0"));
+            await(() -> f.registry.snapshot().stream().filter(o -> o.status() == OrderStatus.NEW).count() == 2);
+            runner.onOrderUpdate(update("RBAL_BTCUSDT_UNVERIFIED", OrderStatus.CANCELED, "0"));
+
+            runPeriodicExecutionReconciliation(runner);
+
+            Set<String> queriedIds = query.queriedIds.get();
+            assertTrue(queriedIds.contains("RBAL_BTCUSDT_UNVERIFIED"));
+            assertFalse(queriedIds.contains("RBAL_BTCUSDT_BUY"));
+            assertFalse(queriedIds.contains("RBAL_BTCUSDT_SELL"));
+            assertEquals(3, queriedIds.size());
         }
     }
     @Test void originalPartialOrderRemainderMustFinishBeforeReplacement()throws Exception {

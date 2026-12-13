@@ -20,7 +20,8 @@ class RebalanceRequoteTest {
         Instant now=Instant.now();BigDecimal price=n("100");
         Market(){super(null,ProductCategory.LINEAR,(IndicatorCalculator)null,20,20,n("2"));}
         public InstrumentSpec loadInstrumentSpec(String s){return new InstrumentSpec(s,n("0.001"),n("0.001"),n("0.1"),n("0.1"));}
-        public MarketSnapshot latestSnapshot(String s){return new MarketSnapshot(s,now,price,new IndicatorSnapshot(now,n("100"),n("200"),n("100"),n("50")));}
+        public MarketSnapshot latestSnapshot(String s){throw new AssertionError("an active or restored Cycle must not fetch candles");}
+        public MarketQuote latestQuote(String s){return new MarketQuote(now,price,price);}
     }
     final Market market=new Market();
     final WorkingOrderRegistry registry=new WorkingOrderRegistry();

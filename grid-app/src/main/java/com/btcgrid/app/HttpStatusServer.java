@@ -1,5 +1,7 @@
 package com.btcgrid.app;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -176,12 +178,24 @@ public class HttpStatusServer implements AutoCloseable {
                     return;
                 }
                 requirePost(exchange);
-                java.util.List<RebalanceMonitorRule> rules = objectMapper.readValue(
-                        exchange.getRequestBody(), new TypeReference<java.util.List<RebalanceMonitorRule>>() {});
+                java.util.List<RebalanceMonitorRule> rules;
+                try {
+                    rules = objectMapper.readValue(
+                            exchange.getRequestBody(), new TypeReference<java.util.List<RebalanceMonitorRule>>() {});
+                } catch (JsonProcessingException e) {
+                    writeJson(exchange, Map.of("ok", false, "message", "监控配置格式无效，请检查触发条件和布林带选项"));
+                    return;
+                }
                 writeJson(exchange, liveControlService.saveRebalanceMonitors(rules));
             });
             createProtectedContext("/api/rebalance-state", exchange -> writeJson(exchange, liveControlService.rebalanceState()));
-            createProtectedContext("/api/rebalance-orders", exchange -> writeJson(exchange, liveControlService.rebalanceOrders()));
+            createProtectedContext("/api/rebalance-orders", exchange -> {
+                var orders = liveControlService.rebalanceOrders();
+                if ("true".equals(queryParam(exchange, "activeOnly"))) {
+                    orders = orders.stream().filter(order -> order.status() == OrderStatus.NEW).toList();
+                }
+                writeJson(exchange, orders);
+            });
             createProtectedContext("/api/rebalance-history", exchange -> writeJson(exchange, liveControlService.rebalanceHistory()));
             createProtectedContext("/api/rebalance-fills", exchange -> writeJson(exchange, liveControlService.rebalanceFillsPage(
                     queryInt(exchange, "limit", 50),
@@ -211,13 +225,15 @@ public class HttpStatusServer implements AutoCloseable {
             });
             createProtectedContext("/api/rebalance-continue-cycle", exchange -> {
                 if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                    writeJson(exchange,liveControlService.previewRebalanceContinuation(queryParam(exchange,"executionId")));
+                    writeJson(exchange, liveControlService.previewRebalanceContinuation(queryParam(exchange, "executionId"),
+                            queryParam(exchange, "lowPrice"), queryParam(exchange, "highPrice")));
                     return;
                 }
                 requirePost(exchange);
                 JsonNode body = objectMapper.readTree(exchange.getRequestBody());
                 String executionId = body.path("executionId").asText("");
-                writeJson(exchange,liveControlService.continueRebalanceCycle(executionId,body.path("confirmation").asText("")));
+                writeJson(exchange, liveControlService.continueRebalanceCycle(executionId, body.path("confirmation").asText(""),
+                        body.path("lowPrice").asText(""), body.path("highPrice").asText("")));
             });
             createProtectedContext("/api/rebalance-close-cycle", exchange -> {
                 requirePost(exchange);
@@ -312,11 +328,7 @@ public class HttpStatusServer implements AutoCloseable {
                 exchange.getResponseHeaders().set("Allow", "GET, POST");
                 exchange.sendResponseHeaders(405, -1); exchange.close(); return;
             }
-            java.math.BigDecimal price = null;
-            if (liveControlService != null) {
-                JsonNode node = objectMapper.valueToTree(liveControlService.rebalanceState()).path("state").path("lastPrice");
-                if (!node.isMissingNode() && !node.isNull()) price = new java.math.BigDecimal(node.asText());
-            }
+            java.math.BigDecimal price = liveControlService == null ? null : liveControlService.rebalanceLastPrice();
             Map<String, Object> result = new java.util.LinkedHashMap<>();
             result.put("ok", true); result.put("config", range); result.put("lastPrice", price);
             result.put("theoreticalRatio", range.targetRatio(price));
@@ -821,6 +833,14 @@ public class HttpStatusServer implements AutoCloseable {
                     .monitor-rule input[type="text"] { width: 140px; }
                     .monitor-rule select { min-width: 84px; }
                     .monitor-rule input[type="checkbox"] { width: 18px; height: 18px; }
+                    .monitor-rule td { vertical-align: top; }
+                    .monitor-condition { min-width: 235px; }
+                    .monitor-condition-fields, .monitor-bollinger-toggle { display: flex; align-items: center; gap: 6px; }
+                    .monitor-condition-fields[hidden] { display: none; }
+                    .monitor-bollinger-toggle { margin-block: 6px; }
+                    .monitor-bollinger-toggle input { margin: 0; }
+                    .monitor-condition-summary, .monitor-condition-market { display: block; margin-top: 5px; max-width: 260px; white-space: normal; }
+                    .monitor-condition-summary { font-weight: 700; }
                     .monitor-rule.current-cycle { background: #edf8f1; }
                     .monitor-current-badge { margin-left: 6px; color: #0f5c3f; font-weight: 800; white-space: nowrap; }
                     .pnl-pos { color: #0f6b45; font-weight: 700; }
@@ -907,8 +927,8 @@ public class HttpStatusServer implements AutoCloseable {
                       <span id="rebalanceMonitorStatus" class="muted">-</span>
                     </div>
                     <div class="table-wrap"><table>
-                      <thead><tr><th>启用</th><th>名称</th><th>方向</th><th>价格条件</th><th>触发价 USDT</th><th>起始倍数</th><th>单格 BTC</th><th>结束 BTC 比例 %</th><th>操作</th></tr></thead>
-                      <tbody id="rebalanceMonitorRules"><tr><td colspan="9" class="muted">暂无监控配置</td></tr></tbody>
+                      <thead><tr><th>启用</th><th>名称</th><th>方向</th><th>触发条件</th><th>起始倍数</th><th>单格 BTC</th><th>结束 BTC 比例 %</th><th>操作</th></tr></thead>
+                      <tbody id="rebalanceMonitorRules"><tr><td colspan="8" class="muted">暂无监控配置</td></tr></tbody>
                     </table></div>
                     <h3>再平衡挂单</h3>
                     <div class="table-wrap">
@@ -930,13 +950,13 @@ public class HttpStatusServer implements AutoCloseable {
                         <div class="metric-line"><span>启动比例</span><strong id="rebalanceCycleStartRatio">-</strong></div>
                         <div class="metric-line"><span>当前比例</span><strong id="rebalanceCycleCurrentRatio">-</strong></div>
                         <div class="metric-line" title="按已保存的高低价格区间和当前价格计算，与页面上方理论 BTC 占比一致"><span>当前理论占比</span><strong id="rebalanceCycleTheoryRatio">-</strong></div>
+                        <div class="metric-line"><span>目标比例</span><strong id="rebalanceCycleTargetRatio">-</strong></div>
                       </div></div>
                       <div class="metric metric-combined"><span>动态水位止盈</span><div class="metric-lines">
                         <div class="metric-line"><span>水位</span><strong id="rebalanceCycleWaterPrice">-</strong></div>
                         <div class="metric-line"><span>当前价格</span><strong id="rebalanceCycleWaterCurrentPrice">-</strong></div>
-                        <div class="metric-line"><span>1% 减半</span><strong id="rebalanceCycleHalfPrice">-</strong></div>
-                        <div class="metric-line"><span>2% 清仓</span><strong id="rebalanceCycleExitPrice">-</strong></div>
-                      </div><small class="muted">自动触发同时要求：做多现价高于本 Cycle 开单价，做空现价低于开单价；相等不触发。</small></div>
+                        <div class="metric-line"><span>__WATER_FULL_EXIT_PERCENT__% 清仓</span><strong id="rebalanceCycleExitPrice">-</strong></div>
+                      </div></div>
                       <div id="rebalanceHistoricalSource" class="notice" style="grid-column:1 / -1" hidden></div>
                       <div class="cycle-price-scenario-row">
                         <div class="metric"><span>启动 / 当前 / 成本价格</span><strong id="rebalanceCyclePriceSummary" class="cycle-price-summary">-</strong></div>
@@ -1001,8 +1021,8 @@ public class HttpStatusServer implements AutoCloseable {
                     <div id="rebalanceCyclesPager" class="pager"></div>
                     <div class="table-wrap">
                       <table>
-                        <thead><tr><th>结束时间</th><th>标的</th><th>方向</th><th>启动价</th><th>结束价</th><th>启动比例</th><th>结束比例</th><th>目标比例</th><th>买入/卖出次数</th><th>耗时</th><th>结束方式</th><th>总盈亏</th><th>订单ID</th><th>执行ID</th><th>操作</th></tr></thead>
-                        <tbody id="rebalanceCycles"><tr><td colspan="15" class="muted">暂无再平衡 Cycle</td></tr></tbody>
+                        <thead><tr><th>结束时间</th><th>标的</th><th>方向</th><th>启动价</th><th>结束价</th><th>启动比例</th><th>结束比例</th><th>目标比例</th><th>买入/卖出次数</th><th>耗时</th><th>总盈亏</th><th>结束方式</th><th>操作</th></tr></thead>
+                        <tbody id="rebalanceCycles"><tr><td colspan="13" class="muted">暂无再平衡 Cycle</td></tr></tbody>
                       </table>
                     </div>
                     <h3>再平衡 Cycle 明细</h3>
@@ -1086,6 +1106,16 @@ public class HttpStatusServer implements AutoCloseable {
                     <h3>继续指定历史 Cycle</h3>
                     <div id="rebalanceContinuationDetails"></div>
                     <p id="rebalanceContinuationMessage" role="status"></p>
+                    <details id="rebalanceContinuationRangeEditor">
+                      <summary>指定本次续跑区间</summary>
+                      <form id="rebalanceContinuationRangeForm">
+                        <div class="grid">
+                          <label>最低价（USDT）<input id="rebalanceContinuationLow" type="number" min="0.00000001" max="1000000000" step="any" required></label>
+                          <label>最高价（USDT）<input id="rebalanceContinuationHigh" type="number" min="0.00000001" max="1000000000" step="any" required></label>
+                        </div>
+                        <button type="submit">按此区间重新预览</button>
+                      </form>
+                    </details>
                     <p class="muted">原成交、费用和盈亏继续累计；之后其他 Cycle 的交易保持独立。首轮委托为当前行情预估，实际按确认时行情复核，可能立即成交。</p>
                     <div style="display:flex;justify-content:flex-end;gap:12px;margin-top:20px">
                       <button id="rebalanceContinuationCancel">取消</button>
@@ -1194,9 +1224,16 @@ public class HttpStatusServer implements AutoCloseable {
                     let priceRangeState = null;
                     let priceRangeDirty = false;
                     let priceRangeRequest = 0;
+                    let priceRangeNoticeSource = '';
                     document.getElementById('rebalancePriceRangeForm').addEventListener('input', () => {
-                      priceRangeDirty = true; renderPriceRange();
+                      priceRangeDirty = true;
+                      priceRangeNoticeSource = '';
+                      renderPriceRange();
                     });
+                    function setPriceRangeNotice(message, source = '') {
+                      priceRangeNoticeSource = source;
+                      setText('rebalancePriceRangeNotice', message);
+                    }
                     function theoreticalRatio(price, low, high) {
                       if (![price, low, high].every(Number.isFinite) || price <= 0 || low <= 0 || high <= low) return null;
                       return Math.max(0, Math.min(1, (high - price) / (high - low)));
@@ -1208,11 +1245,11 @@ public class HttpStatusServer implements AutoCloseable {
                       const ratio = config ? theoreticalRatio(price, Number(config.lowPrice), Number(config.highPrice)) : null;
                       setText('rebalanceTheoryRatio', ratio == null ? '-' : formatPercent(ratio));
                       setText('rebalanceCycleTheoryRatio', ratio == null ? '-' : formatPercent(ratio));
-                      if (priceRangeDirty) {
+                      if (priceRangeDirty && priceRangeNoticeSource !== 'save-error') {
                         const low = Number(document.getElementById('rebalanceRangeLow').value);
                         const high = Number(document.getElementById('rebalanceRangeHigh').value);
                         const preview = theoreticalRatio(price, low, high);
-                        setText('rebalancePriceRangeNotice', low > 0 && high > low
+                        setPriceRangeNotice(low > 0 && high > low
                           ? `未保存${preview == null ? '' : '；修改后理论占比 ' + formatPercent(preview)}` : '最高价必须大于最低价，且最低价大于0');
                       }
                     }
@@ -1224,38 +1261,58 @@ public class HttpStatusServer implements AutoCloseable {
                       }
                       renderPriceRange();
                     }
+                    async function fetchApiJson(url, options) {
+                      const endpoint = url.split('?')[0];
+                      const response = await fetch(url, {...options, redirect: 'manual'});
+                      if (response.type === 'opaqueredirect' || response.status === 401) {
+                        throw new Error('登录会话已失效，请从控制台入口重新登录');
+                      }
+                      const failure = `${endpoint} 请求失败（HTTP ${response.status}）`;
+                      if (!(response.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+                        throw new Error(response.ok ? `${endpoint} 返回了非 JSON 响应（HTTP ${response.status}）` : failure);
+                      }
+                      let result;
+                      try {
+                        result = await response.json();
+                      } catch {
+                        throw new Error(response.ok ? `${endpoint} 返回的 JSON 数据无效` : failure);
+                      }
+                      if (!response.ok) throw new Error(result?.message || failure);
+                      return result;
+                    }
                     async function refreshRebalancePriceRange() {
                       const request = ++priceRangeRequest;
                       try {
-                        const response = await fetch('/api/rebalance-price-range');
-                        const result = await response.json();
+                        const result = await fetchApiJson('/api/rebalance-price-range');
                         if (request !== priceRangeRequest) return;
-                        if (!response.ok || !result.ok) throw new Error(result.message || '价格配置读取失败');
+                        if (!result.ok) throw new Error(result.message || '价格配置读取失败');
+                        if (priceRangeNoticeSource === 'read-error') setPriceRangeNotice('-');
                         applyPriceRange(result.config);
                       } catch (error) {
                         if (request !== priceRangeRequest) return;
                         priceRangeConfig = null; renderPriceRange();
-                        setText('rebalancePriceRangeNotice', error.message || '价格配置读取失败');
+                        if (priceRangeNoticeSource !== 'save-error') {
+                          setPriceRangeNotice(error.message || '价格配置读取失败', 'read-error');
+                        }
                       }
                     }
                     async function saveRebalancePriceRange() {
                       const low = document.getElementById('rebalanceRangeLow').value.trim();
                       const high = document.getElementById('rebalanceRangeHigh').value.trim();
                       if (!Number.isFinite(Number(low)) || !Number.isFinite(Number(high)) || Number(low) <= 0 || Number(high) <= Number(low)) {
-                        setText('rebalancePriceRangeNotice', '最高价必须大于最低价，且最低价大于0'); return;
+                        setPriceRangeNotice('最高价必须大于最低价，且最低价大于0', 'save-error'); return;
                       }
                       const request = ++priceRangeRequest;
                       const controls = ['rebalanceRangeLow', 'rebalanceRangeHigh', 'saveRebalancePriceRangeButton'].map(id => document.getElementById(id));
                       controls.forEach(input => input.disabled = true);
                       try {
-                        const response = await fetch('/api/rebalance-price-range', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({lowPrice:low, highPrice:high})});
-                        const result = await response.json();
-                        if (!response.ok || !result.ok) throw new Error(result.message || '价格配置保存失败');
+                        const result = await fetchApiJson('/api/rebalance-price-range', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({lowPrice:low, highPrice:high})});
+                        if (!result.ok) throw new Error(result.message || '价格配置保存失败');
                         priceRangeRequest++; priceRangeDirty = false; applyPriceRange(result.config);
                         document.getElementById('rebalanceRangeLow').value = result.config.lowPrice;
                         document.getElementById('rebalanceRangeHigh').value = result.config.highPrice;
-                        setText('rebalancePriceRangeNotice', '已保存');
-                      } catch (error) { setText('rebalancePriceRangeNotice', error.message || '价格配置保存失败'); }
+                        setPriceRangeNotice('已保存');
+                      } catch (error) { setPriceRangeNotice(error.message || '价格配置保存失败', 'save-error'); }
                       finally { controls.forEach(input => input.disabled = false); }
                     }
                     let rebalanceDirty = false;
@@ -1341,6 +1398,55 @@ public class HttpStatusServer implements AutoCloseable {
                       const path = document.getElementById('rebalanceConfigPath');
                       if (path) path.textContent = config && config.configFilePath ? `保存到 ${config.configFilePath}` : '-';
                     }
+                    const monitorIntervals = {H4:'4 小时', M15:'15 分钟', M1:'1 分钟'};
+                    let monitorMarket = {bands:{}, price:null, cycleRunning:false};
+                    function monitorComparison(trigger) {
+                      return trigger === 'BELOW' ? '低于' : '高于';
+                    }
+                    function monitorConditionText(rule) {
+                      const price = `价格${monitorComparison(rule.trigger)} ${formatNumber(rule.triggerPrice)} USDT`;
+                      const boll = rule.bollinger;
+                      if (!boll) return price;
+                      const rail = boll.trigger === 'BELOW' ? '下轨' : '上轨';
+                      return `${price}，且${monitorComparison(boll.trigger)}布林带 ${monitorIntervals[boll.interval]}${rail}`;
+                    }
+                    function monitorConditionPayload(row) {
+                      const field = key => row.querySelector(`[data-field="${key}"]`);
+                      return {
+                        trigger:field('trigger').value, triggerPrice:field('triggerPrice').value,
+                        bollinger:field('bollingerEnabled').checked
+                          ? {interval:field('bollingerInterval').value, trigger:field('bollingerTrigger').value}
+                          : null
+                      };
+                    }
+                    function updateMonitorCondition(row) {
+                      const condition = monitorConditionPayload(row);
+                      const boll = condition.bollinger;
+                      row.querySelector('[data-bollinger-fields]').hidden = !boll;
+                      const summary = row.querySelector('[data-condition-summary]');
+                      const market = row.querySelector('[data-condition-market]');
+                      summary.textContent = condition.triggerPrice ? monitorConditionText(condition) : '请输入触发价';
+                      if (!boll) {
+                        market.textContent = '';
+                        return;
+                      }
+                      const band = monitorMarket.bands[boll.interval];
+                      if (!band) {
+                        const enabled = row.querySelector('[data-field="enabled"]').checked;
+                        market.textContent = monitorMarket.cycleRunning ? 'Cycle 运行中，待命时刷新布林带'
+                          : enabled ? '等待布林带数据' : '规则启用后更新布林带';
+                        return;
+                      }
+                      const rail = boll.trigger === 'BELOW' ? '下轨' : '上轨';
+                      const railPrice = boll.trigger === 'BELOW' ? band.lower : band.upper;
+                      const price = monitorMarket.price;
+                      const passes = (trigger, threshold) => trigger === 'BELOW'
+                        ? Number(price) < Number(threshold) : Number(price) > Number(threshold);
+                      const matched = price != null && Number(condition.triggerPrice) > 0
+                        ? ` · 现价 ${formatNumber(price)} · 价格条件${passes(condition.trigger, condition.triggerPrice) ? '已满足' : '未满足'} · 布林带条件${passes(boll.trigger, railPrice) ? '已满足' : '未满足'}`
+                        : '';
+                      market.textContent = `${rail} ${formatNumber(railPrice)} USDT · 收盘于 ${formatTime(band.closedAtMillis)}${matched}`;
+                    }
                     function monitorRow(rule) {
                       const row = document.createElement('tr');
                       row.className = 'monitor-rule';
@@ -1348,17 +1454,36 @@ public class HttpStatusServer implements AutoCloseable {
                       row.innerHTML = `<td><input data-field="enabled" type="checkbox"></td>
                         <td><input data-field="name" type="text" placeholder="监控名称"></td>
                         <td><select data-field="side"><option value="BUY">做多</option><option value="SELL">做空</option></select></td>
-                        <td><select data-field="trigger"><option value="BELOW">小于</option><option value="ABOVE">大于</option></select></td>
-                        <td><input data-field="triggerPrice" type="number" min="0.01" step="any"></td>
+                        <td class="monitor-condition">
+                          <div class="monitor-condition-fields">
+                            <select data-field="trigger" aria-label="价格比较"><option value="BELOW">低于</option><option value="ABOVE">高于</option></select>
+                            <input data-field="triggerPrice" type="number" min="0.01" step="any" aria-label="触发价 USDT"><span>USDT</span>
+                          </div>
+                          <label class="monitor-bollinger-toggle"><input data-field="bollingerEnabled" type="checkbox">叠加布林带条件</label>
+                          <div data-bollinger-fields class="monitor-condition-fields" hidden>
+                            <select data-field="bollingerInterval" aria-label="布林带 K 线周期">
+                              <option value="H4">4 小时</option><option value="M15">15 分钟</option><option value="M1">1 分钟</option>
+                            </select>
+                            <select data-field="bollingerTrigger" aria-label="布林带价格位置">
+                              <option value="BELOW">低于下轨</option><option value="ABOVE">高于上轨</option>
+                            </select>
+                          </div>
+                          <span data-condition-summary class="monitor-condition-summary"></span>
+                          <small data-condition-market class="monitor-condition-market"></small>
+                        </td>
                         <td><input data-field="initialSteps" type="number" min="0.001" step="any"></td>
                         <td><input data-field="gridQty" type="number" min="0.000001" step="any"></td>
-                        <td><input data-field="targetPercent" type="number" min="0" max="100" step="any"></td>
+                        <td><input data-field="targetPercent" type="number" min="0" max="__MONITOR_MAX_TARGET_PERCENT__" step="any"></td>
                         <td><button type="button" data-action="up" title="上移">↑</button><button type="button" data-action="down" title="下移">↓</button><button class="danger" type="button" data-action="delete">删除</button></td>`;
                       for (const field of ['name', 'side', 'trigger', 'triggerPrice', 'initialSteps', 'gridQty']) {
                         row.querySelector(`[data-field="${field}"]`).value = rule[field] ?? '';
                       }
                       row.querySelector('[data-field="enabled"]').checked = Boolean(rule.enabled);
-                      row.querySelector('[data-field="targetPercent"]').value = Number(rule.targetRatio ?? 1) * 100;
+                      row.querySelector('[data-field="bollingerEnabled"]').checked = Boolean(rule.bollinger);
+                      row.querySelector('[data-field="bollingerInterval"]').value = rule.bollinger?.interval ?? 'M15';
+                      row.querySelector('[data-field="bollingerTrigger"]').value = rule.bollinger?.trigger ?? 'BELOW';
+                      const targetPercent = Number(rule.targetRatio ?? 1) * 100;
+                      row.querySelector('[data-field="targetPercent"]').value = Number(targetPercent.toPrecision(16));
                       row.querySelector('[data-action="up"]').onclick = () => {
                         if (row.previousElementSibling && row.previousElementSibling.classList.contains('monitor-rule')) {
                           row.parentNode.insertBefore(row, row.previousElementSibling);
@@ -1372,22 +1497,29 @@ public class HttpStatusServer implements AutoCloseable {
                         }
                       };
                       row.querySelector('[data-action="delete"]').onclick = () => { row.remove(); rebalanceMonitorsDirty = true; };
+                      row.addEventListener('input', () => updateMonitorCondition(row));
+                      row.addEventListener('change', () => updateMonitorCondition(row));
+                      updateMonitorCondition(row);
                       return row;
                     }
-                    function renderRebalanceMonitors(data, state) {
+                    function renderRebalanceMonitors(data, state, quotePrice) {
                       const cycleRunning = state && (state.status === 'GRID_ACTIVE' || state.status === 'GRID_OPENING');
+                      monitorMarket = {bands:data?.bands ?? {}, price:quotePrice, cycleRunning};
                       const active = cycleRunning && data && data.active && data.active.id ? data.active : null;
                       const startRule = active && data.activeSnapshot && data.activeSnapshot.id === active.id
                         ? data.activeSnapshot : active;
                       const activeText = active
-                        ? `${active.name || active.id}｜${startRule.side === 'BUY' ? '做多' : '做空'}｜启动条件：价格${startRule.trigger === 'BELOW' ? '小于' : '大于'}${formatNumber(startRule.triggerPrice)}｜起始 ${formatNumber(startRule.initialSteps)} × ${formatNumber(startRule.gridQty)} BTC｜当前结束比例 ${formatPercent(active.targetRatio)}`
+                        ? `${active.name || active.id}｜${startRule.side === 'BUY' ? '做多' : '做空'}｜启动条件：${monitorConditionText(startRule)}｜起始 ${formatNumber(startRule.initialSteps)} × ${formatNumber(startRule.gridQty)} BTC｜当前结束比例 ${formatPercent(active.targetRatio)}`
                         : cycleRunning ? '原配置启动（无关联监控规则）' : '-';
                       setText('rebalanceCycleMonitorRule', activeText);
                       setText('rebalanceMonitorStatus', active
                         ? `当前 Cycle：${active.name || active.id}（${active.side === 'BUY' ? '做多' : '做空'}）`
                         : cycleRunning ? '当前 Cycle 由原配置启动' : data && data.configured ? '监控待命' : '未配置');
-                      if (rebalanceMonitorsDirty) return;
                       const body = document.getElementById('rebalanceMonitorRules');
+                      if (rebalanceMonitorsDirty || body.contains(document.activeElement)) {
+                        body.querySelectorAll('.monitor-rule').forEach(updateMonitorCondition);
+                        return startRule;
+                      }
                       body.replaceChildren();
                       for (const rule of (data && data.rules) || []) {
                         const row = monitorRow(rule);
@@ -1401,11 +1533,12 @@ public class HttpStatusServer implements AutoCloseable {
                         }
                         body.appendChild(row);
                       }
-                      if (!body.children.length) body.innerHTML = '<tr><td colspan="9" class="muted">暂无监控配置</td></tr>';
+                      if (!body.children.length) body.innerHTML = '<tr><td colspan="8" class="muted">暂无监控配置</td></tr>';
+                      return startRule;
                     }
                     function addRebalanceMonitor() {
                       const body = document.getElementById('rebalanceMonitorRules');
-                      if (body.querySelector('.muted')) body.replaceChildren();
+                      if (!body.querySelector('.monitor-rule')) body.replaceChildren();
                       body.appendChild(monitorRow({enabled:false, name:'', side:'BUY', trigger:'BELOW',
                         triggerPrice:'10000', initialSteps:'5', gridQty:'0.006', targetRatio:1}));
                       rebalanceMonitorsDirty = true;
@@ -1417,7 +1550,7 @@ public class HttpStatusServer implements AutoCloseable {
                         const field = key => row.querySelector(`[data-field="${key}"]`);
                         return {id:row.dataset.id || null, name:field('name').value,
                           enabled:field('enabled').checked, side:field('side').value,
-                          trigger:field('trigger').value, triggerPrice:field('triggerPrice').value,
+                          ...monitorConditionPayload(row),
                           initialSteps:field('initialSteps').value, gridQty:field('gridQty').value,
                           targetRatio:String(Number(field('targetPercent').value) / 100)};
                       });
@@ -1615,41 +1748,47 @@ public class HttpStatusServer implements AutoCloseable {
                       banner.textContent = title || '';
                     }
                     let refreshInFlight = false;
+                    let lastRefreshError = '';
                     async function refresh() {
                       if (refreshInFlight) return;
                       refreshInFlight = true;
                       try {
-                        return await (pageMode === 'rebalance' ? refreshRebalance() : refreshGrid());
+                        await (pageMode === 'rebalance' ? refreshRebalance() : refreshGrid());
+                        const notice = document.getElementById(pageMode === 'rebalance' ? 'rebalanceNotice' : 'actionNotice');
+                        if (lastRefreshError && notice.textContent === lastRefreshError) {
+                          notice.className = 'notice';
+                          notice.textContent = '';
+                        }
+                        lastRefreshError = '';
                       } catch (error) {
-                        const message = `刷新失败：${error && error.message ? error.message : error}`;
-                        if (pageMode === 'rebalance') showRebalanceResult('error', message);
-                        else showActionResult('error', message);
+                        lastRefreshError = `刷新失败：${error.message}`;
+                        if (pageMode === 'rebalance') showRebalanceResult('error', lastRefreshError);
+                        else showActionResult('error', lastRefreshError);
                       } finally {
                         refreshInFlight = false;
                       }
                     }
                     async function refreshRebalance() {
                       const priceRangePromise = refreshRebalancePriceRange();
-                      const rebalanceFillsPromise = loadRebalanceFillsPage(true);
-                      const [control, rebalanceConfig, rebalanceState, rebalanceOrders, rebalanceCycles, rebalanceCurrentCycle, rebalanceRecentFills, rebalanceMonitors] = await Promise.all([
-                        fetch('/api/control').then(r=>r.json()),
-                        fetch('/api/rebalance-config').then(r=>r.json()),
-                        fetch('/api/rebalance-state').then(r=>r.json()),
-                        fetch('/api/rebalance-orders').then(r=>r.json()),
-                        fetch(`/api/rebalance-cycles?limit=${rebalancePageSize}&offset=${rebalanceCyclesOffset}`).then(r=>r.json()),
-                        fetch('/api/rebalance-current-cycle').then(r=>r.json()),
-                        fetch('/api/rebalance-fills?limit=20&offset=0').then(r=>r.json()),
-                        fetch('/api/rebalance-monitors').then(r=>r.json())
+                      const cyclesPromise = loadRebalanceCyclesPage(true);
+                      const [control, rebalanceConfig, rebalanceState, rebalanceOrders, rebalanceCurrentCycle, rebalanceRecentFills, rebalanceMonitors] = await Promise.all([
+                        fetchApiJson('/api/control'),
+                        fetchApiJson('/api/rebalance-config'),
+                        fetchApiJson('/api/rebalance-state'),
+                        fetchApiJson('/api/rebalance-orders?activeOnly=true'),
+                        fetchApiJson('/api/rebalance-current-cycle'),
+                        fetchApiJson('/api/rebalance-fills?limit=20&offset=0'),
+                        fetchApiJson('/api/rebalance-monitors'),
+                        loadRebalanceFillsPage(true)
                       ]);
-                      const rebalanceCycleItems = rebalanceCycles && rebalanceCycles.items ? rebalanceCycles.items : [];
                       const rawRuntimeState = rebalanceState && rebalanceState.state ? rebalanceState.state : null;
                       const runtimeState = rawRuntimeState
                         && Object.prototype.hasOwnProperty.call(rebalanceState, 'gridReferencePrice')
                         ? {...rawRuntimeState, gridReferencePrice: rebalanceState.gridReferencePrice, continuation: rebalanceState.continuation}
                         : rawRuntimeState;
                       if (rebalanceConfig && rebalanceConfig.config) applyRebalanceConfig(rebalanceConfig.config);
-                      renderRebalanceMonitors(rebalanceMonitors,
-                        runtimeState);
+                      const monitorQuotePrice = rebalanceState?.assetSnapshotFresh === false ? null : runtimeState?.lastPrice;
+                      const startRule = renderRebalanceMonitors(rebalanceMonitors, runtimeState, monitorQuotePrice);
                       renderRebalanceState(runtimeState, control);
                       const activeRebalanceOrders = (rebalanceOrders || []).filter(isActiveOrder);
                       renderRebalanceOrders(activeRebalanceOrders, rebalanceCurrentCycle, runtimeState);
@@ -1657,14 +1796,12 @@ public class HttpStatusServer implements AutoCloseable {
                         rebalanceCurrentCycle,
                         runtimeState,
                         activeRebalanceOrders,
-                        rebalanceRecentFills && rebalanceRecentFills.items ? rebalanceRecentFills.items : []
+                        rebalanceRecentFills && rebalanceRecentFills.items ? rebalanceRecentFills.items : [],
+                        startRule
                       );
-                      renderRebalanceCycles(rebalanceCycleItems, rebalanceCycles && rebalanceCycles.summary);
-                      renderRebalancePager('rebalanceCyclesPager', rebalanceCycles, rebalanceCyclesOffset, 'rebalance-cycles-page');
                       const fundingDetails = document.getElementById('rebalanceFundingFeesDetails');
                       if (fundingDetails && fundingDetails.open) loadRebalanceFundingFeesPage();
-                      await rebalanceFillsPromise;
-                      await priceRangePromise;
+                      await Promise.all([priceRangePromise, cyclesPromise]);
                     }
                     function rebalanceFillsCacheKey(offset, price) {
                       return `${price || '*'}|${offset}`;
@@ -1681,8 +1818,7 @@ public class HttpStatusServer implements AutoCloseable {
                       }
                     }
                     async function fetchRebalanceFillsPage(offset, price) {
-                      return fetch(`/api/rebalance-fills?limit=${rebalancePageSize}&offset=${offset}${price ? '&price=' + encodeURIComponent(price) : ''}`)
-                        .then(r => r.json());
+                      return fetchApiJson(`/api/rebalance-fills?limit=${rebalancePageSize}&offset=${offset}${price ? '&price=' + encodeURIComponent(price) : ''}`);
                     }
                     function renderRebalanceFillsPage(page, offset) {
                       const fills = page && page.items ? page.items.map(item => {
@@ -1746,7 +1882,7 @@ public class HttpStatusServer implements AutoCloseable {
                         query.set('minPrice', price);
                         query.set('maxPrice', (Number(price) + 0.09999999).toFixed(8));
                       }
-                      return fetch(`/api/fills-page?${query}`).then(r => r.json());
+                      return fetchApiJson(`/api/fills-page?${query}`);
                     }
                     function prefetchNextGridFillsPage(page, offset, price) {
                       if (!page || !page.hasMore) return;
@@ -1779,11 +1915,11 @@ public class HttpStatusServer implements AutoCloseable {
                     }
                     async function refreshGrid() {
                       const [control, status, cycles, currentCycle, solBollMonitor] = await Promise.all([
-                        fetch('/api/control').then(r=>r.json()),
-                        fetch('/api/active-status').then(r=>r.json()),
-                        fetch('/api/cycles').then(r=>r.json()),
-                        fetch('/api/current-cycle').then(r=>r.json()),
-                        fetch('/api/sol-contract-boll-monitor').then(r=>r.json())
+                        fetchApiJson('/api/control'),
+                        fetchApiJson('/api/active-status'),
+                        fetchApiJson('/api/cycles'),
+                        fetchApiJson('/api/current-cycle'),
+                        fetchApiJson('/api/sol-contract-boll-monitor')
                       ]);
                       const activeOrders = (status.workingOrders || []).filter(isActiveOrder);
                       renderSummary(control, status, activeOrders);
@@ -1858,21 +1994,23 @@ public class HttpStatusServer implements AutoCloseable {
                       `).join('');
                     }
                 """).concat("""
-                    function renderRebalanceCurrentCycle(cycle, state, activeOrders, recentFillItems) {
+                    function renderRebalanceCurrentCycle(cycle, state, activeOrders, recentFillItems, startRule) {
                       const resumeLabel = document.getElementById('rebalanceHistoricalSource');
                       const historical = cycle && cycle.startedAt && state && state.continuation;
                       resumeLabel.hidden = !historical;
-                      resumeLabel.textContent = historical ? `历史 Cycle 续跑中 · 上次结束于 ${formatTime(state.continuation.endedAt)}` : '';
+                      const resumedGridQty = historical && state.continuation.baseGridQty;
+                      resumeLabel.textContent = historical
+                        ? `历史 Cycle · 上次结束于 ${formatTime(state.continuation.endedAt)}${resumedGridQty ? ' · 单格 ' + formatNumber(resumedGridQty) + ' BTC' : ''}` : '';
                       if (!cycle || !cycle.startedAt) {
                         setText('rebalanceCycleScenarioLabel', rebalanceScenarioLabel(null, state));
                         setText('rebalanceCyclePnl', '-');
                         setText('rebalanceCycleDirection', '-');
                         setText('rebalanceCycleStartRatio', '-');
                         setText('rebalanceCycleCurrentRatio', '-');
+                        setText('rebalanceCycleTargetRatio', '-');
                         setText('rebalanceCyclePriceSummary', '-');
                         setText('rebalanceCycleWaterPrice', '-');
                         setText('rebalanceCycleWaterCurrentPrice', '-');
-                        setText('rebalanceCycleHalfPrice', '-');
                         setText('rebalanceCycleExitPrice', '-');
                         setText('rebalanceCycleFullInventoryPrice', '-');
                         setText('rebalanceCycleCounts', '-');
@@ -1902,6 +2040,7 @@ public class HttpStatusServer implements AutoCloseable {
                       setText('rebalanceCycleDirection', formatEntryDirection(cycle.entryDirection));
                       setText('rebalanceCycleStartRatio', formatPercent(cycle.startRatio));
                       setText('rebalanceCycleCurrentRatio', formatPercent(state && state.currentRatio));
+                      setText('rebalanceCycleTargetRatio', formatPercent(state && state.targetRatio));
                       setHtml('rebalanceCyclePriceSummary', formatCyclePriceSummary(cycle));
                       const equityUsdt = Number(state && state.totalEquityUsdt);
                       const btcPrice = Number(cycle.marketPrice || (state && state.lastPrice));
@@ -1910,8 +2049,10 @@ public class HttpStatusServer implements AutoCloseable {
                       const waterPrice = costPrice(cycle);
                       setText('rebalanceCycleWaterPrice', formatPrice2(waterPrice));
                       setText('rebalanceCycleWaterCurrentPrice', formatPrice2(btcPrice));
-                      setText('rebalanceCycleHalfPrice', formatPrice2(waterPrice == null ? null : waterPrice * (shortCycle ? 0.99 : 1.01)));
-                      setText('rebalanceCycleExitPrice', formatPrice2(waterPrice == null ? null : waterPrice * (shortCycle ? 0.98 : 1.02)));
+                      const waterExitRate = __WATER_FULL_EXIT_PERCENT__ / 100;
+                      const waterExitPrice = waterPrice == null ? null
+                        : waterPrice * (1 + (shortCycle ? -waterExitRate : waterExitRate));
+                      setText('rebalanceCycleExitPrice', formatPrice2(waterExitPrice));
                       setText('rebalanceCycleScenarioLabel', rebalanceScenarioLabel(cycle, state));
                       if (shortCycle) {
                         const targetRatioEstimate = Number.isFinite(equityUsdt) && Number.isFinite(netBtcQty) && netBtcQty > 0
@@ -1920,7 +2061,7 @@ public class HttpStatusServer implements AutoCloseable {
                         setText('rebalanceCycleFullInventoryPrice', formatTargetRatioEstimate(targetRatioEstimate));
                       } else {
                         const fullInventoryEstimate = Number.isFinite(equityUsdt) && Number.isFinite(netBtcQty) && netBtcQty > 0
-                          ? estimateFullInventoryPrice(state, btcPrice, cycle, activeOrders, recentFillItems)
+                          ? estimateDownsideRatioPrice(state, cycle, activeOrders, recentFillItems, startRule)
                           : null;
                         setHtml('rebalanceCycleFullInventoryPrice', formatFullInventoryEstimate(fullInventoryEstimate));
                       }
@@ -1935,7 +2076,7 @@ public class HttpStatusServer implements AutoCloseable {
                       setText('rebalanceCycleQty', `${formatNumber(cycle.buyQty)} / ${formatNumber(cycle.sellQty)}`);
                       setText('rebalanceCycleDuration', formatDuration(cycle.durationSeconds));
                       setText('rebalanceCycleCumQty', formatNumber(cycle.cumulativeQty));
-                      const plannedCycleQty = estimatePlannedCycleQty(cycle);
+                      const plannedCycleQty = estimatePlannedCycleQty(cycle, state, startRule);
                       const actualCycleQty = Number(cycle.cumulativeQty);
                       const cycleQtyDeviation = Number.isFinite(plannedCycleQty) && Number.isFinite(actualCycleQty)
                         ? actualCycleQty - plannedCycleQty
@@ -1944,7 +2085,7 @@ public class HttpStatusServer implements AutoCloseable {
                         'rebalanceCyclePlannedQty',
                         Number.isFinite(plannedCycleQty)
                           ? `${formatNumber(plannedCycleQty)} / ${formatNumber(actualCycleQty)} BTC`
-                          : '-'
+                          : `— / ${formatNumber(actualCycleQty)} BTC`
                       );
                       setText(
                         'rebalanceCycleQtyDeviation',
@@ -2003,7 +2144,7 @@ public class HttpStatusServer implements AutoCloseable {
                           <td>${esc(displaySymbol(f.symbol))}</td>
                           <td>${formatSide(f.side)}</td>
                           <td>${esc(formatNumber(f.qty))}</td>
-                          <td>${sizingBoostBadge(boost)}</td>
+                          <td>${sizingBoostBadge(boost)}${stoppedRecoveryLabel(f)}</td>
                           <td>${esc(formatNumber(f.price))}</td>
                           <td>${formatPriceDiff(priceDiff)}</td>
                           <td>${esc(formatNumber(f.value))}</td>
@@ -2017,6 +2158,13 @@ public class HttpStatusServer implements AutoCloseable {
                         </tr>
                       `;
                       }).join('');
+                    }
+                    function stoppedRecoveryLabel(fill) {
+                      if (!fill.configJson) return '';
+                      try {
+                        return JSON.parse(fill.configJson).stoppedRecovery
+                          ? ' <span title="由停止后的交易所成交核对入账">停止后补记</span>' : '';
+                      } catch { return ''; }
                     }
                     function toggleRebalanceFundingFees() {
                       const details = document.getElementById('rebalanceFundingFeesDetails');
@@ -2046,14 +2194,14 @@ public class HttpStatusServer implements AutoCloseable {
                         setText('rebalanceFundingFeesPager', `读取失败：${error && error.message ? error.message : error}`);
                       }
                     }
-                    async function loadRebalanceCyclesPage() {
+                    async function loadRebalanceCyclesPage(background = false) {
                       const requestId = ++rebalanceCyclesRequestId;
                       const offset = rebalanceCyclesOffset;
-                      setText('rebalanceCyclesPager', '读取 Cycle 历史...');
+                      if (!background) setText('rebalanceCyclesPager', '读取 Cycle 历史...');
                       try {
-                        const page = await fetch(
+                        const page = await fetchApiJson(
                           `/api/rebalance-cycles?limit=${rebalancePageSize}&offset=${offset}`
-                        ).then(r => r.json());
+                        );
                         if (requestId !== rebalanceCyclesRequestId || offset !== rebalanceCyclesOffset) return;
                         renderRebalanceCycles(page && page.items ? page.items : [], page && page.summary);
                         renderRebalancePager(
@@ -2093,14 +2241,22 @@ public class HttpStatusServer implements AutoCloseable {
                     }
                 """).concat("""
                     let continuationBusy = false;
-                    function confirmHistoricalContinuation(preview, button) {
+                    function confirmHistoricalContinuation(preview, button, requestedRange) {
                       const dialog = document.getElementById('rebalanceContinuationDialog');
                       const confirmButton = document.getElementById('rebalanceContinuationConfirm');
                       const details = document.getElementById('rebalanceContinuationDetails');
+                      const rangeEditor = document.getElementById('rebalanceContinuationRangeEditor');
+                      const rangeForm = document.getElementById('rebalanceContinuationRangeForm');
+                      const lowInput = document.getElementById('rebalanceContinuationLow');
+                      const highInput = document.getElementById('rebalanceContinuationHigh');
+                      rangeEditor.open = !!requestedRange.lowPrice || (preview.ok && !preview.canContinue);
+                      lowInput.value = requestedRange.lowPrice || '';
+                      highInput.value = requestedRange.highPrice || '';
                       const rows = [
                         ['选中的 Cycle', preview.endTime ? formatTime(preview.endTime) + ' 结束' : button.dataset.endLabel + ' 结束'],
                         ['原始开始时间', preview.startedAt ? formatTime(preview.startedAt) : '—'],
                         ['保留仓位', preview.retainedQty == null ? '—' : formatNumber(preview.retainedQty) + ' BTC'],
+                        ['基础单格', preview.baseGridQty == null ? '—' : formatNumber(preview.baseGridQty) + ' BTC'],
                         ['续跑参考价', preview.referencePrice == null ? '—' : formatNumber(preview.referencePrice) + ' USDT'],
                         ['当前行情', preview.currentPrice == null ? '—' : formatNumber(preview.currentPrice) + ' USDT'],
                         ['相对参考价', preview.priceDifference == null ? '—' : formatNumber(preview.priceDifference) + ' USDT / ' + formatPercent(Number(preview.priceDifference) / Number(preview.referencePrice))],
@@ -2112,24 +2268,56 @@ public class HttpStatusServer implements AutoCloseable {
                       document.getElementById('rebalanceContinuationMessage').textContent = [preview.message,preview.rangeSource,preview.settingsSource].filter(Boolean).join('；');
                       confirmButton.disabled = !(preview.ok && preview.canContinue && preview.confirmation && preview.orders && preview.orders.length);
                       return new Promise(resolve => {
-                        let accepted = false;
-                        confirmButton.onclick = () => { if (confirmButton.disabled) return; accepted = true; confirmButton.disabled = true; dialog.close(); };
+                        let action = null;
+                        confirmButton.onclick = () => {
+                          if (confirmButton.disabled) return;
+                          action = {confirmation: preview.confirmation};
+                          confirmButton.disabled = true;
+                          dialog.close();
+                        };
+                        rangeForm.oninput = () => { confirmButton.disabled = true; };
+                        rangeForm.onsubmit = event => {
+                          event.preventDefault();
+                          action = {range: {lowPrice: lowInput.value, highPrice: highInput.value}};
+                          dialog.close();
+                        };
                         document.getElementById('rebalanceContinuationCancel').onclick = () => dialog.close();
-                        dialog.onclose = () => { confirmButton.onclick = null; dialog.onclose = null; resolve(accepted); };
+                        dialog.onclose = () => {
+                          confirmButton.onclick = null;
+                          rangeForm.oninput = null;
+                          rangeForm.onsubmit = null;
+                          dialog.onclose = null;
+                          resolve(action);
+                        };
                         dialog.showModal();
                       });
                     }
                     async function continueEndedRebalanceCycle(executionId, button) {
                       if (continuationBusy) return;
                       continuationBusy = true; button.disabled = true;
+                      let submitted = false;
                       try {
-                        const preview = await fetch(`/api/rebalance-continue-cycle?executionId=${encodeURIComponent(executionId)}`).then(r=>r.json());
-                        if (!await confirmHistoricalContinuation(preview, button)) return;
-                        const response = await fetch('/api/rebalance-continue-cycle', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({executionId,confirmation:preview.confirmation})});
-                        const result = await response.json();
-                        alert(result.message || (result.ok ? '续跑已登记' : '续跑未完成，请刷新核对'));
+                        let range = {};
+                        while (true) {
+                          const query = new URLSearchParams({executionId, ...range});
+                          const preview = await fetchApiJson(`/api/rebalance-continue-cycle?${query}`);
+                          const action = await confirmHistoricalContinuation(preview, button, range);
+                          if (!action) return;
+                          if (action.range) {
+                            range = action.range;
+                            continue;
+                          }
+                          submitted = true;
+                          const result = await fetchApiJson('/api/rebalance-continue-cycle', {
+                            method:'POST', headers:{'content-type':'application/json'},
+                            body:JSON.stringify({executionId, confirmation:action.confirmation, ...range})
+                          });
+                          alert(result.message || (result.ok ? '续跑已登记' : '续跑未完成，请刷新核对'));
+                          return;
+                        }
                       } catch (error) {
-                        alert('续跑请求结果待核对，请刷新状态；不会自动重发：' + (error.message || error));
+                        const message = submitted ? '续跑请求结果待核对，请刷新状态；不会自动重发' : '续跑预览失败';
+                        alert(message + '：' + (error.message || error));
                       } finally { continuationBusy = false; button.disabled = false; await refreshRebalance(); }
                     }
                     document.addEventListener('click', event => {
@@ -2152,15 +2340,13 @@ public class HttpStatusServer implements AutoCloseable {
                           <td>-</td>
                           <td><strong>${formatCycleCounts(summary)}（${cycleCount} 个 Cycle）</strong></td>
                           <td><strong>${formatDuration(summary && summary.durationSeconds)}</strong></td>
-                          <td>-</td>
                           <td><strong>${formatPnl(summary && summary.totalPnl)}</strong></td>
-                          <td>-</td>
                           <td>-</td>
                           <td>-</td>
                         </tr>
                       `;
                       const emptyRow = !cycles || cycles.length === 0
-                        ? '<tr><td colspan="15" class="muted">暂无再平衡 Cycle</td></tr>'
+                        ? '<tr><td colspan="13" class="muted">暂无再平衡 Cycle</td></tr>'
                         : '';
                       const cycleRows = (cycles || []).slice(0, 100).map(c => `
                         <tr>
@@ -2174,10 +2360,8 @@ public class HttpStatusServer implements AutoCloseable {
                           <td>${formatPercent(c.targetRatio)}</td>
                           <td>${formatCycleCounts(c)}</td>
                           <td>${formatDuration(c.durationSeconds)}</td>
-                          <td>${esc(c.endReasonLabel || c.endReason || '')}</td>
                           <td>${formatPnl(c.totalPnlAtFill)}</td>
-                          <td>${esc(c.clientOrderId)}</td>
-                          <td>${esc(c.executionId)}</td>
+                          <td>${esc(c.endReasonLabel || c.endReason || '')}</td>
                           <td><button class="compact" data-action="rebalance-cycle-detail" data-execution-id="${esc(c.executionId)}">明细</button>
                           ${c.canContinue ? `<button class="compact start" data-action="rebalance-cycle-continue" data-execution-id="${esc(c.executionId)}" data-end-label="${esc(formatTime(c.time))}" ${continuationBusy?'disabled':''}>继续运行</button>` : ''}</td>
                         </tr>
@@ -2852,9 +3036,10 @@ public class HttpStatusServer implements AutoCloseable {
                       return Number.isFinite(fallback) && fallback > 0 ? fallback : NaN;
                     }
                     function rebalanceScenarioLabel(cycle, state) {
-                      return isShortRebalanceCycle(cycle, state)
+                      const target = Number(state && state.targetRatio);
+                      return isShortRebalanceCycle(cycle, state) || !(Number.isFinite(target) && target > 0)
                         ? '达到目标比例时预计 BTC 价格'
-                        : '单边下跌至 100% BTC 比例（情景推演）';
+                        : `单边下跌至 ${formatPercent(target)} BTC 比例（情景推演）`;
                     }
                     function estimateProjectedFeeRate(cycle, recentFillItems) {
                       const cumulativeTurnover = Math.max(
@@ -2868,76 +3053,47 @@ public class HttpStatusServer implements AutoCloseable {
                         ? Math.min(0.001, cumulativeTradingFee / cumulativeTurnover)
                         : 0;
                     }
-                    function estimateFullInventoryPrice(state, currentPrice, cycle, activeOrders, recentFillItems) {
+                    function estimateDownsideRatioPrice(state, cycle, activeOrders, recentFillItems, startRule) {
                       const equity = Number(state && state.totalEquityUsdt);
                       const netQty = Number(state && state.netBaseQty);
-                      const spacing = Number(latestRebalanceConfig && latestRebalanceConfig.baseGridSpacing);
-                      const baseBuyQty = Number(latestRebalanceConfig && (latestRebalanceConfig.autoBaseGridQty || latestRebalanceConfig.baseGridQty));
-                      const maxInventoryQty = Number(latestRebalanceConfig && latestRebalanceConfig.maxInventoryQty);
-                      const signedCycleQty = Number(cycle && cycle.cumulativeQty) || 0;
-                      const cycleQty = Math.max(0, signedCycleQty);
-                      const activeBuy = (activeOrders || []).find(order =>
-                        order && order.side === 'BUY' && Number.isFinite(Number(order.price)) && Number(order.price) > 0
-                      );
-                      const projectedFeeRate = estimateProjectedFeeRate(cycle, recentFillItems);
-                      const latestFillPrice = gridReferencePrice(state, cycle);
-                      let price = activeBuy
-                        ? Number(activeBuy.price)
-                        : (Number.isFinite(latestFillPrice) && latestFillPrice > 0 ? latestFillPrice * (1 - spacing) : NaN);
-                      let buyQty = activeBuy ? Number(activeBuy.qty) : baseBuyQty;
-                      if (!Number.isFinite(equity) || !Number.isFinite(netQty) || !Number.isFinite(currentPrice)
-                          || !Number.isFinite(spacing) || !Number.isFinite(baseBuyQty)
-                          || !Number.isFinite(price) || !Number.isFinite(buyQty)
-                          || equity <= 0 || netQty < 0 || currentPrice <= 0 || spacing <= 0 || spacing >= 1
-                          || baseBuyQty <= 0 || price <= 0 || buyQty <= 0) return null;
-                      let nonBtcValue = equity - netQty * currentPrice;
-                      if (nonBtcValue <= 0) {
-                        return {
-                          nonBtcValue,
-                          current: {price: currentPrice, requiredQty: 0, maxAdditionalQty: 0, reachable: true},
-                          initial: null
-                        };
-                      }
+                      const currentPrice = Number(state && state.lastPrice);
+                      const targetRatio = Number(state && state.targetRatio);
+                      const config = latestRebalanceConfig || {};
+                      const spacing = Number(config.baseGridSpacing);
+                      const restoredGridQty = state && state.continuation && state.continuation.baseGridQty;
+                      const baseBuyQty = Number(restoredGridQty || (startRule ? startRule.gridQty : (config.autoBaseGridQty || config.baseGridQty)));
+                      const maxInventoryQty = Number(config.maxInventoryQty);
+                      if (![equity, netQty, currentPrice, targetRatio, spacing, baseBuyQty].every(Number.isFinite)
+                          || equity <= 0 || netQty <= 0 || currentPrice <= 0 || targetRatio <= 0
+                          || spacing <= 0 || spacing >= 1 || baseBuyQty <= 0) return null;
 
-                      const maxAdditionalQty = Number.isFinite(maxInventoryQty) && maxInventoryQty > 0
-                        ? Math.max(0, maxInventoryQty - cycleQty)
-                        : null;
-                      const current = simulateFixedFullInventoryPrice(
-                        nonBtcValue,
-                        price,
-                        buyQty,
-                        baseBuyQty,
-                        spacing,
-                        maxAdditionalQty,
-                        projectedFeeRate
+                      const signedCycleQty = Number(cycle && cycle.cumulativeQty) || 0;
+                      const inventoryCap = maxInventoryQty > 0 && Number.isFinite(maxInventoryQty) ? maxInventoryQty : null;
+                      const currentCap = inventoryCap === null ? null : Math.max(0, inventoryCap - Math.max(0, signedCycleQty));
+                      const activeBuy = (activeOrders || []).find(order =>
+                        order && order.side === 'BUY' && Number(order.price) > 0 && Number(order.qty) > 0
                       );
+                      const nextGridPrice = gridReferencePrice(state, cycle) * (1 - spacing);
+                      const firstPrice = activeBuy ? Number(activeBuy.price) : nextGridPrice;
+                      const feeRate = estimateProjectedFeeRate(cycle, recentFillItems);
+                      const current = simulateDownsideRatioPrice(
+                        equity - netQty * currentPrice, netQty, currentPrice, targetRatio,
+                        firstPrice, activeBuy ? Number(activeBuy.qty) : baseBuyQty,
+                        baseBuyQty, spacing, currentCap, feeRate
+                      );
+
                       const startRatio = Number(cycle && cycle.startRatio);
                       const startPrice = Number(cycle && cycle.startPrice);
                       const initialNetQty = netQty - signedCycleQty;
-                      const initialSteps = Number(latestRebalanceConfig && latestRebalanceConfig.autoInitialSteps);
-                      const initialOrderQty = latestRebalanceConfig && latestRebalanceConfig.mode === 'auto_cycle'
-                        && Number.isFinite(initialSteps) && initialSteps > 0
-                        ? baseBuyQty * initialSteps
-                        : baseBuyQty;
-                      const initialEquity = Number.isFinite(startRatio) && startRatio > 0
-                          && Number.isFinite(startPrice) && startPrice > 0
-                          && Number.isFinite(initialNetQty) && initialNetQty > 0
-                        ? initialNetQty * startPrice / startRatio
-                        : NaN;
-                      const initialNonBtcValue = initialEquity - initialNetQty * startPrice;
-                      const initial = Number.isFinite(initialNonBtcValue) && initialNonBtcValue > 0
-                          && Number.isFinite(initialOrderQty) && initialOrderQty > 0
-                        ? simulateInitialFullInventoryPrice(
-                            initialNonBtcValue,
-                            startPrice,
-                            initialOrderQty,
-                            baseBuyQty,
-                            spacing,
-                            Number.isFinite(maxInventoryQty) && maxInventoryQty > 0 ? maxInventoryQty : null,
-                            projectedFeeRate
+                      const isAuto = ['auto_cycle', 'auto_long_below', 'auto_short_cycle'].includes(config.mode);
+                      const initialSteps = Number(startRule ? startRule.initialSteps : (isAuto ? config.autoInitialSteps : 1));
+                      const initial = [startRatio, startPrice, initialNetQty, initialSteps].every(value => Number.isFinite(value) && value > 0)
+                        ? simulateDownsideRatioPrice(
+                            initialNetQty * startPrice * (1 / startRatio - 1), initialNetQty, startPrice, targetRatio,
+                            startPrice, baseBuyQty * initialSteps, baseBuyQty, spacing, inventoryCap, feeRate
                           )
                         : null;
-                      return {nonBtcValue, initialNonBtcValue, projectedFeeRate, current, initial};
+                      return {current, initial};
                     }
                     function estimateTargetRatioPrice(state, currentPrice, cycle, activeOrders, recentFillItems) {
                       const equity = Number(state && state.totalEquityUsdt);
@@ -2957,7 +3113,7 @@ public class HttpStatusServer implements AutoCloseable {
                       if (!Number.isFinite(equity) || !Number.isFinite(netQty) || !Number.isFinite(currentPrice)
                           || !Number.isFinite(targetRatio) || !Number.isFinite(spacing) || !Number.isFinite(baseSellQty)
                           || !Number.isFinite(price) || !Number.isFinite(sellQty)
-                          || equity <= 0 || netQty <= 0 || currentPrice <= 0 || targetRatio <= 0 || targetRatio >= 1
+                          || equity <= 0 || netQty <= 0 || currentPrice <= 0 || targetRatio <= 0
                           || spacing <= 0 || baseSellQty <= 0 || price <= 0 || sellQty <= 0) return null;
                       const currentRatio = netQty * currentPrice / equity;
                       if (currentRatio <= targetRatio) {
@@ -2996,81 +3152,65 @@ public class HttpStatusServer implements AutoCloseable {
                       }
                       return {price: null, requiredQty, targetRatio, reachable: false, reason: 'price-ceiling'};
                     }
-                    function estimatePlannedCycleQty(cycle) {
+                    function estimatePlannedCycleQty(cycle, state, startRule) {
                       const startPrice = Number(cycle && cycle.startPrice);
                       const marketPrice = Number(cycle && cycle.marketPrice);
                       const spacing = Number(latestRebalanceConfig && latestRebalanceConfig.baseGridSpacing);
-                      const baseQty = Number(latestRebalanceConfig && (latestRebalanceConfig.autoBaseGridQty || latestRebalanceConfig.baseGridQty));
-                      const initialSteps = Number(latestRebalanceConfig && latestRebalanceConfig.autoInitialSteps);
-                      const initialQty = latestRebalanceConfig && latestRebalanceConfig.mode === 'auto_cycle'
-                        && Number.isFinite(initialSteps) && initialSteps > 0
-                        ? baseQty * initialSteps
-                        : baseQty;
+                      const continuation = state && state.continuation;
+                      const continuedBaseQty = continuation && cycle && continuation.startedAt === cycle.startedAt
+                        ? continuation.baseGridQty : null;
+                      const baseQty = Number(cycle && (cycle.originalBaseGridQty ?? continuedBaseQty ?? startRule?.gridQty));
+                      const initialQty = Number(cycle && cycle.initialOrderNetQty);
                       if (!Number.isFinite(startPrice) || !Number.isFinite(marketPrice)
                           || !Number.isFinite(spacing) || !Number.isFinite(baseQty)
                           || !Number.isFinite(initialQty) || startPrice <= 0 || marketPrice <= 0
                           || spacing <= 0 || spacing >= 1 || baseQty <= 0 || initialQty <= 0) return NaN;
-                      const movedLevels = Math.floor(
-                        Math.log(marketPrice / startPrice) / Math.log(1 - spacing) + 1e-9
-                      );
-                      return Math.max(0, initialQty + movedLevels * baseQty);
+                      const direction = isShortRebalanceCycle(cycle, state) ? -1 : 1;
+                      const stepRatio = 1 - direction * spacing;
+                      const movedLevels = Math.floor(Math.log(marketPrice / startPrice) / Math.log(stepRatio) + 1e-9);
+                      return direction * Math.max(0, initialQty + movedLevels * baseQty);
                     }
-                    function simulateInitialFullInventoryPrice(nonBtcValue, startPrice, initialOrderQty, baseBuyQty, spacing, maxAdditionalQty, projectedFeeRate) {
-                      const initialCost = initialOrderQty * startPrice * (1 + projectedFeeRate);
-                      if (initialCost >= nonBtcValue) {
-                        return {
-                          price: startPrice,
-                          requiredQty: initialOrderQty,
-                          maxAdditionalQty,
-                          reachable: maxAdditionalQty === null || initialOrderQty <= maxAdditionalQty + 1e-12,
-                          reason: maxAdditionalQty !== null && initialOrderQty > maxAdditionalQty + 1e-12 ? 'inventory-cap' : null
-                        };
-                      }
-                      const remainingCap = maxAdditionalQty === null
-                        ? null
-                        : Math.max(0, maxAdditionalQty - initialOrderQty);
-                      const continuation = simulateFixedFullInventoryPrice(
-                        nonBtcValue - initialCost,
-                        startPrice * (1 - spacing),
-                        baseBuyQty,
-                        baseBuyQty,
-                        spacing,
-                        remainingCap,
-                        projectedFeeRate
-                      );
-                      return {
-                        ...continuation,
-                        requiredQty: initialOrderQty + Number(continuation.requiredQty || 0),
-                        maxAdditionalQty
-                      };
-                    }
-                    function simulateFixedFullInventoryPrice(nonBtcValue, firstPrice, firstQty, baseBuyQty, spacing, maxAdditionalQty, projectedFeeRate) {
-                      let remainingValue = nonBtcValue;
-                      let price = firstPrice;
+                    function simulateDownsideRatioPrice(nonBtcValue, netQty, currentPrice, targetRatio,
+                        firstPrice, firstQty, baseBuyQty, spacing, maxAdditionalQty, feeRate) {
+                      let price = currentPrice;
+                      let buyPrice = Math.min(firstPrice, currentPrice);
                       let buyQty = firstQty;
                       let requiredQty = 0;
-                      for (let step = 0; step < 100000 && price > 0; step += 1) {
+                      for (let step = 0; step < 100000; step += 1) {
+                        const btcValue = netQty * price;
+                        const equity = btcValue + nonBtcValue;
+                        if (equity > 0 && btcValue >= targetRatio * equity - 1e-9) {
+                          return {price, requiredQty, reachable: true};
+                        }
                         const availableQty = maxAdditionalQty === null
                           ? buyQty
                           : Math.min(buyQty, Math.max(0, maxAdditionalQty - requiredQty));
-                        if (availableQty <= 0) {
-                          return {price, requiredQty, maxAdditionalQty, reachable: false, reason: 'inventory-cap'};
+                        const canBuy = availableQty > 1e-12 && Number.isFinite(buyPrice) && buyPrice > 0 && buyPrice <= price;
+                        // With negative non-BTC value, the ratio can rise between grid buys as equity falls.
+                        if (equity > 0 && targetRatio > 1 && nonBtcValue < 0) {
+                          const crossing = -(targetRatio / (targetRatio - 1)) * nonBtcValue / netQty;
+                          if (crossing > 0 && crossing <= price && (!canBuy || crossing >= buyPrice)) {
+                            return {price: crossing, requiredQty, reachable: true};
+                          }
                         }
-                        remainingValue -= availableQty * price * (1 + projectedFeeRate);
+                        if (!canBuy) {
+                          return {price: null, requiredQty, reachable: false,
+                            reason: availableQty <= 1e-12 ? 'inventory-cap' : 'price-floor'};
+                        }
+                        price = buyPrice;
+                        if (netQty * price + nonBtcValue <= availableQty * price * feeRate) {
+                          return {price: null, requiredQty, reachable: false, reason: 'equity-floor'};
+                        }
+                        netQty += availableQty;
+                        nonBtcValue -= availableQty * price * (1 + feeRate);
                         requiredQty += availableQty;
-                        if (remainingValue <= 0) {
-                          return {price, requiredQty, maxAdditionalQty, reachable: true};
-                        }
-                        if (availableQty + 1e-12 < buyQty) {
-                          return {price, requiredQty, maxAdditionalQty, reachable: false, reason: 'inventory-cap'};
-                        }
-                        price *= (1 - spacing);
+                        buyPrice = price * (1 - spacing);
                         buyQty = baseBuyQty;
                       }
-                      return {price: null, requiredQty, maxAdditionalQty, reachable: false, reason: 'price-floor'};
+                      return {price: null, requiredQty, reachable: false, reason: 'price-floor'};
                     }
                     function formatFullInventoryEstimate(estimate) {
-                      if (!estimate || !estimate.current) return '-';
+                      if (!estimate) return '-';
                       const scenarioText = (scenario, label) => {
                         if (!scenario) return `${label} -`;
                         const required = formatNumber(scenario.requiredQty);
@@ -3080,6 +3220,7 @@ public class HttpStatusServer implements AutoCloseable {
                         if (scenario.reason === 'inventory-cap') {
                           return `${label} 不可达（库存上限内最多增加 ${required} BTC）`;
                         }
+                        if (scenario.reason === 'equity-floor') return `${label} 不可达（账户权益不足）`;
                         return `${label} 不可达（价格归零前约增加 ${required} BTC）`;
                       };
                       return `<span>${esc(scenarioText(estimate.initial, '周期初始口径：'))}</span>`
@@ -3125,6 +3266,8 @@ public class HttpStatusServer implements AutoCloseable {
                 </html>
                 """)
                 .replace("__GRID_UI_URL__", gridUiUrl.isBlank() ? "/grid" : gridUiUrl)
-                .replace("__REBALANCE_UI_URL__", rebalanceUiUrl.isBlank() ? "/rebalance" : rebalanceUiUrl);
+                .replace("__REBALANCE_UI_URL__", rebalanceUiUrl.isBlank() ? "/rebalance" : rebalanceUiUrl)
+                .replace("__MONITOR_MAX_TARGET_PERCENT__", Integer.toString(RebalanceMonitorRule.MAX_TARGET_PERCENT))
+                .replace("__WATER_FULL_EXIT_PERCENT__", Integer.toString(RebalanceWaterExit.FULL_EXIT_PERCENT));
     }
 }

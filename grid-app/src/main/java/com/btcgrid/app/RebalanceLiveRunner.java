@@ -3,6 +3,7 @@ package com.btcgrid.app;
 import com.btcgrid.bybit.adapter.BybitPrivateStreamGateway;
 import com.btcgrid.bybit.adapter.BybitFundingFeeQueryGateway;
 import com.btcgrid.bybit.adapter.BybitOrderQueryGateway;
+import com.btcgrid.bybit.adapter.BybitRateLimitException;
 import com.btcgrid.common.live.PrivateExecutionListener;
 import com.btcgrid.common.live.PrivateFundingFeeListener;
 import com.btcgrid.common.live.PrivateOrderListener;
@@ -14,6 +15,7 @@ import com.btcgrid.common.model.OrderUpdateEvent;
 import com.btcgrid.common.model.WorkingOrder;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,6 +35,8 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
     private static final Duration OPEN_ORDER_VISIBILITY_GRACE = Duration.ofSeconds(10);
     private static final Duration FUNDING_FEE_QUERY_WINDOW = Duration.ofDays(7).minusMillis(1);
     private static final Duration FUNDING_FEE_RECONCILE_OVERLAP = Duration.ofMinutes(1);
+    private static final Duration EXECUTION_HISTORY_LOOKBACK = Duration.ofDays(7);
+    private static final long MAX_EXECUTION_BACKOFF_SECONDS = 30;
 
     private final RebalanceService rebalanceService;
     private final BybitPrivateStreamGateway privateStreamGateway;
@@ -65,6 +69,10 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
     private final AtomicBoolean terminalRefreshQueued = new AtomicBoolean(false);
     private final AtomicBoolean initialPollComplete = new AtomicBoolean(false);
     private final AtomicInteger terminalRefreshRetries = new AtomicInteger();
+    // Accessed by the initial poll and then by the single runner thread.
+    private final Set<String> reconciledTerminalOrders = new HashSet<>();
+    private long executionBackoffSeconds;
+    private volatile Instant executionHistoryRetryAt = Instant.EPOCH;
 
     public RebalanceLiveRunner(
             RebalanceService rebalanceService,
@@ -134,6 +142,10 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
         return running.get() && !shutdown.get();
     }
 
+    Map<RebalanceMonitorRule.Interval, RebalanceMonitorBands.Band> currentMonitorBands() {
+        return rebalanceService.currentMonitorBands();
+    }
+
     @Override
     public void onExecution(FillEvent fillEvent) {
         handleExecution(fillEvent, "rebalance-stream");
@@ -176,14 +188,21 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
     private void queueTerminalRefresh() {
         if (!isRunning() || !initialPollComplete.get() || terminalRefreshes.isEmpty()
                 || !terminalRefreshQueued.compareAndSet(false,true)) return;
-        try { scheduler.execute(this::refreshAfterTerminalOrders); }
-        catch (java.util.concurrent.RejectedExecutionException e) {
+        try {
+            long delayMillis = Math.max(0, Duration.between(Instant.now(), executionHistoryRetryAt).toMillis() + 1);
+            scheduler.schedule(this::refreshAfterTerminalOrders, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException e) {
             terminalRefreshQueued.set(false);
             if (!shutdown.get()) throw e;
         }
     }
 
     private void refreshAfterTerminalOrders() {
+        if (Instant.now().isBefore(executionHistoryRetryAt)) {
+            terminalRefreshQueued.set(false);
+            queueTerminalRefresh();
+            return;
+        }
         Map<String,TerminalRefresh> batch = Map.copyOf(terminalRefreshes);
         boolean completed = false;
         try {
@@ -195,8 +214,11 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
                     .filter(o -> RebalanceService.isRebalanceClientOrder(o.clientOrderId()))
                     .filter(o -> o.createdAt() != null && !o.createdAt().isBefore(from))
                     .map(WorkingOrder::clientOrderId).collect(Collectors.toSet());
+            Set<String> executionQueryIds = new HashSet<>(ids);
+            executionQueryIds.removeAll(reconciledTerminalOrders);
+            executionQueryIds.addAll(batch.keySet());
             ids.addAll(batch.keySet());
-            List<FillEvent> executions = orderQueryGateway.fetchExecutions(symbol,ids,from,Instant.now());
+            List<FillEvent> executions = fetchExecutionHistory(executionQueryIds, from, Instant.now());
             for (Map.Entry<String,TerminalRefresh> target : batch.entrySet()) {
                 java.math.BigDecimal found = executions.stream()
                         .filter(f -> target.getKey().equals(f.clientOrderId()))
@@ -216,6 +238,7 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
             }
             // Use the usual ratio/range/funding/exit gates, with fresh market and account snapshots.
             rebalanceService.onPoll();
+            reconciledTerminalOrders.addAll(batch.keySet());
             batch.forEach((id,target) -> terminalRefreshes.remove(id,target));
             completed = true;
             eventLogger.info("rebalance.terminal-refresh.complete",Map.of("orders",batch.size()));
@@ -298,7 +321,9 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
             if (context != null && !context.ready())
                 rebalanceService.verifyContinuationFunding(() -> reconcileContinuationFunding(context));
             reconcileFundingFees();
-            reconcileMissingExecutions();
+            if (!terminalRefreshQueued.get() || !privateStreamConnected.get()) {
+                reconcileMissingExecutions();
+            }
             reconcileOpenOrders();
             if (terminalRefreshes.isEmpty()) rebalanceService.onPoll();
             else { terminalRefreshRetries.set(0); queueTerminalRefresh(); }
@@ -308,11 +333,19 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
         }
     }
 
-    public Map<String,Object> previewEndedCycle(List<FillRecord> fills,FillRecord end) {
+    public Map<String,Object> previewEndedCycle(List<FillRecord> fills, FillRecord end, java.math.BigDecimal baseGridQty) {
         assertContinuationReady();
         if(orderQueryGateway!=null && !orderQueryGateway.fetchOpenOrders(symbol).isEmpty())
             throw new IllegalStateException("交易所仍有挂单，暂不能续跑历史 Cycle");
-        return rebalanceService.previewEndedCycle(fills,end);
+        return rebalanceService.previewEndedCycle(fills, end, baseGridQty);
+    }
+
+    public void suspendOrderPlacement() {
+        rebalanceService.suspendOrderPlacement();
+    }
+
+    public java.math.BigDecimal activeBaseGridQty() {
+        return rebalanceService.activeBaseGridQty();
     }
 
     public void ignoreHistoricalExecutions(Set<String> executionIds) {
@@ -483,19 +516,21 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
     }
 
     private boolean reconcileMissingExecutions() {
-        if (orderQueryGateway == null) {
+        if (orderQueryGateway == null || Instant.now().isBefore(executionHistoryRetryAt)) {
             return false;
         }
         Set<String> clientOrderIds = workingOrderRegistry.snapshot().stream()
                 .map(WorkingOrder::clientOrderId)
                 .filter(RebalanceService::isRebalanceClientOrder)
+                .filter(id -> !reconciledTerminalOrders.contains(id) || terminalRefreshes.containsKey(id))
                 .collect(Collectors.toSet());
         if (clientOrderIds.isEmpty()) {
             return false;
         }
         boolean reconciled = false;
         try {
-            for (FillEvent fillEvent : orderQueryGateway.fetchRecentExecutions(symbol, clientOrderIds)) {
+            Instant end = Instant.now();
+            for (FillEvent fillEvent : fetchExecutionHistory(clientOrderIds, end.minus(EXECUTION_HISTORY_LOOKBACK), end)) {
                 reconciled = handleExecution(fillEvent, "rebalance-rest-reconcile") || reconciled;
             }
         } catch (RuntimeException e) {
@@ -503,6 +538,24 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
             alertService.warning("REBALANCE_EXECUTION_RECONCILE_FAILED", "Rebalance execution reconciliation failed", Map.of("message", e.getMessage()));
         }
         return reconciled;
+    }
+
+    private List<FillEvent> fetchExecutionHistory(Set<String> clientOrderIds, Instant start, Instant end) {
+        try {
+            List<FillEvent> executions = orderQueryGateway.fetchExecutionsForOrders(symbol, clientOrderIds, start, end);
+            executionBackoffSeconds = 0;
+            executionHistoryRetryAt = Instant.EPOCH;
+            return executions;
+        } catch (BybitRateLimitException e) {
+            executionBackoffSeconds = Math.min(MAX_EXECUTION_BACKOFF_SECONDS, Math.max(2, executionBackoffSeconds * 2));
+            executionHistoryRetryAt = Instant.now().plusSeconds(executionBackoffSeconds);
+            eventLogger.warn("rebalance.execution-history.rate-limited", Map.of(
+                    "retryAt", executionHistoryRetryAt,
+                    "delaySeconds", executionBackoffSeconds,
+                    "clientOrderCount", clientOrderIds.size()
+            ));
+            throw e;
+        }
     }
 
     private boolean reconcileFundingFees() {
@@ -584,15 +637,15 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
                     .filter(order -> !remoteOpenClientOrderIds.contains(order.clientOrderId()))
                     .filter(order -> order.createdAt() == null || !order.createdAt().isAfter(visibilityCutoff))
                     .toList();
-            if (locallyOpenButMissingRemote.isEmpty()) {
+            if (locallyOpenButMissingRemote.isEmpty() || Instant.now().isBefore(executionHistoryRetryAt)) {
                 return OpenOrderReconciliation.none();
             }
-            List<FillEvent> missingOrderExecutions = orderQueryGateway.fetchRecentExecutions(
-                    symbol,
-                    locallyOpenButMissingRemote.stream()
-                            .map(WorkingOrder::clientOrderId)
-                            .collect(Collectors.toSet())
-            );
+            Set<String> missingOrderIds = locallyOpenButMissingRemote.stream()
+                    .map(WorkingOrder::clientOrderId)
+                    .collect(Collectors.toSet());
+            Instant end = Instant.now();
+            List<FillEvent> missingOrderExecutions = fetchExecutionHistory(
+                    missingOrderIds, end.minus(EXECUTION_HISTORY_LOOKBACK), end);
             Set<String> clientOrderIdsWithExecutions = missingOrderExecutions.stream()
                     .map(FillEvent::clientOrderId)
                     .collect(Collectors.toSet());
@@ -619,6 +672,7 @@ public class RebalanceLiveRunner implements AutoCloseable, PrivateExecutionListe
                     .collect(Collectors.toSet());
             List<WorkingOrder> terminalOrders = orderQueryGateway.fetchRecentOrders(symbol, missingClientOrderIds).stream()
                     .filter(order -> order.status() == OrderStatus.CANCELED || order.status() == OrderStatus.EXPIRED)
+                    .filter(order -> order.cumulativeExecutedQty() != null && order.cumulativeExecutedQty().signum() == 0)
                     .toList();
             List<WorkingOrder> awaitingConfirmation = missingWithoutExecutions.stream()
                     .filter(order -> terminalOrders.stream().noneMatch(terminal -> terminal.clientOrderId().equals(order.clientOrderId())))

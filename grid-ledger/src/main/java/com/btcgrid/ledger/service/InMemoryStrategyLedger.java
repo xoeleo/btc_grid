@@ -135,7 +135,9 @@ public class InMemoryStrategyLedger implements StrategyLedger {
             BigDecimal pnlPerUnit = marketSnapshot.markPrice().subtract(avgEntryPrice, MATH_CONTEXT);
             floatingPnl = netQty.multiply(pnlPerUnit, MATH_CONTEXT);
         }
-        lastFillZone = marketSnapshot.indicators().zoneOf(lastFillPrice.signum() == 0 ? marketSnapshot.lastPrice() : lastFillPrice);
+        if (marketSnapshot.indicators() != null) {
+            lastFillZone = marketSnapshot.indicators().zoneOf(lastFillPrice.signum() == 0 ? marketSnapshot.lastPrice() : lastFillPrice);
+        }
         updatedAt = marketSnapshot.timestamp();
     }
 

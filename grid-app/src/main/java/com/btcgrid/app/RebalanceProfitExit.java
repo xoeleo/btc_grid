@@ -75,13 +75,16 @@ public final class RebalanceProfitExit {
 
     public void armManual(Instant startedAt) {
         if (startedAt == null) throw new IllegalStateException("No active rebalance cycle");
-        if (control != null && !matches(startedAt))
+        CurrentCycleSummary cycle = summary.apply(null);
+        if (cycle == null || cycle.startedAt() == null)
+            throw new IllegalStateException("当前 Cycle 暂无可核对的成交账本");
+        if (control != null && !matches(cycle.startedAt()))
             throw new IllegalStateException("Existing exit instruction belongs to another cycle");
         if (control != null && !"WAITING".equals(control.phase))
             throw new IllegalStateException("Cycle exit already in progress or complete");
         if (control == null) {
             control = new Control();
-            control.cycleStartMillis = startedAt.toEpochMilli();
+            control.cycleStartMillis = cycle.startedAt().toEpochMilli();
         }
         control.mode = "MANUAL";
         control.phase = "EXITING";
@@ -109,8 +112,10 @@ public final class RebalanceProfitExit {
         if (!armed()) return false;
         if (complete()) { message = manual() ? "manual cycle close complete; idle; new cycles paused" : "profit exit complete; new cycles disabled"; return true; }
         CurrentCycleSummary cycle = summary.apply(market.markPrice());
+        // A manual request is bound to the active ledger when the operator clicks.
+        // The runtime can record order submission before the ledger's first fill.
         if (cycle == null || !matches(cycle.startedAt())
-                || (startedAt != null && !matches(startedAt))
+                || (!manual() && startedAt != null && !matches(startedAt))
                 || (startedAt == null && cycle.cumulativeQty().signum() != 0)) {
             message = "profit exit waiting for matching cycle; new cycles disabled";
             return true;
