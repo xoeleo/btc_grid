@@ -21,10 +21,13 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 public class BybitSdkAccountGateway implements BybitAccountGateway {
+
+    private static final String RESERVE_UID_ENV = "BTCGRID_REBALANCE_RESERVE_SUBACCOUNT_UID";
 
     private final BybitSdkClientFactory clientFactory;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -34,6 +37,36 @@ public class BybitSdkAccountGateway implements BybitAccountGateway {
 
     public BybitSdkAccountGateway(BybitSdkClientFactory clientFactory) {
         this.clientFactory = clientFactory;
+    }
+
+    @Override
+    public RebalanceAccounts rebalanceAccounts(
+            String accountType, String baseCoin, String quoteCoin, ProductCategory positionCategory, String symbol
+    ) {
+        String uid = System.getenv().getOrDefault(RESERVE_UID_ENV, "").trim();
+        if (uid.isEmpty()) {
+            return BybitAccountGateway.super.rebalanceAccounts(accountType, baseCoin, quoteCoin, positionCategory, symbol);
+        }
+        if (!uid.matches("[1-9][0-9]*")) {
+            throw new IllegalStateException("Invalid Rebalance reserve subaccount UID");
+        }
+        String base = normalize(baseCoin, "BTC");
+        String quote = normalize(quoteCoin, "USDT");
+        AssetOverview before;
+        try {
+            before = readAssetOverview(base, quote, uid);
+        } catch (RuntimeException e) {
+            AccountAssetSnapshot trading = walletSnapshot(accountType, base, quote, positionCategory, symbol);
+            return new RebalanceAccounts(trading, null, uid, String.valueOf(e.getMessage()));
+        }
+        AccountAssetSnapshot trading = walletSnapshot(accountType, base, quote, positionCategory, symbol);
+        try {
+            // Bracket the main-account read so a transfer during sampling does not count one side twice.
+            AssetOverview after = readAssetOverview(base, quote, uid);
+            return new RebalanceAccounts(trading, combineReserve(trading, before, after, Instant.now()), uid, "");
+        } catch (RuntimeException e) {
+            return new RebalanceAccounts(trading, null, uid, String.valueOf(e.getMessage()));
+        }
     }
 
     @Override
@@ -84,49 +117,67 @@ public class BybitSdkAccountGateway implements BybitAccountGateway {
             ProductCategory positionCategory,
             String symbol
     ) {
-        JsonNode root = signedAssetOverview(normalizedBaseCoin + "," + normalizedQuoteCoin);
-        int retCode = root.path("retCode").asInt();
+        AssetOverview assets = readAssetOverview(normalizedBaseCoin, normalizedQuoteCoin, "");
+        BigDecimal contractPositionQty = contractPositionQty(positionCategoryForRatio(positionCategory), symbol);
+        return new AccountAssetSnapshot(
+                assets.timestamp(), normalizedAccountType, normalizedBaseCoin, normalizedQuoteCoin,
+                assets.baseBalance(), assets.quoteBalance(), contractPositionQty,
+                assets.baseBalance().add(contractPositionQty), assets.totalEquity()
+        );
+    }
+
+    private AssetOverview readAssetOverview(String baseCoin, String quoteCoin, String memberId) {
+        JsonNode root = signedAssetOverview(baseCoin + "," + quoteCoin, memberId);
+        int retCode = root.path("retCode").asInt(-1);
         if (retCode != 0) {
             throw new IllegalStateException("getAssetBalanceOverview rejected by Bybit: retCode="
                     + retCode + ", retMsg=" + root.path("retMsg").asText("unknown Bybit error"));
         }
+        return parseAssetOverview(root, baseCoin, quoteCoin);
+    }
+
+    AssetOverview parseAssetOverview(JsonNode root, String baseCoin, String quoteCoin) {
         JsonNode result = root.path("result");
-        BigDecimal totalEquity = decimal(result.path("totalEquity").asText("0"));
+        BigDecimal totalEquity = new BigDecimal(result.path("totalEquity").asText());
+        long responseTime = root.path("time").asLong(0);
         BigDecimal baseBalance = BigDecimal.ZERO;
         BigDecimal quoteBalance = BigDecimal.ZERO;
         JsonNode accounts = result.path("list");
-        if (accounts.isArray()) {
-            for (JsonNode account : accounts) {
-                String type = account.path("accountType").asText("");
-                if ("UnifiedTradingAccount".equalsIgnoreCase(type) || "FundingAccount".equalsIgnoreCase(type)) {
-                    baseBalance = baseBalance.add(coinDetailBalance(account.path("coinDetail"), normalizedBaseCoin));
-                    quoteBalance = quoteBalance.add(coinDetailBalance(account.path("coinDetail"), normalizedQuoteCoin));
-                } else if ("Earn".equalsIgnoreCase(type)) {
-                    JsonNode categories = account.path("categories");
-                    if (categories.isArray()) {
-                        for (JsonNode category : categories) {
-                            baseBalance = baseBalance.add(coinDetailBalance(category.path("coinDetail"), normalizedBaseCoin));
-                            quoteBalance = quoteBalance.add(coinDetailBalance(category.path("coinDetail"), normalizedQuoteCoin));
-                        }
-                    }
-                }
+        if (!accounts.isArray() || responseTime <= 0) {
+            throw new IllegalStateException("Bybit asset overview has no account list or response timestamp");
+        }
+        for (JsonNode account : accounts) {
+            String type = account.path("accountType").asText("");
+            if ("UnifiedTradingAccount".equalsIgnoreCase(type)
+                    || "FundingAccount".equalsIgnoreCase(type)
+                    || "Earn".equalsIgnoreCase(type)) {
+                baseBalance = baseBalance.add(accountCoinBalance(account, baseCoin));
+                quoteBalance = quoteBalance.add(accountCoinBalance(account, quoteCoin));
             }
         }
-        BigDecimal contractPositionQty = contractPositionQty(positionCategoryForRatio(positionCategory), symbol);
-        BigDecimal netBaseQty = baseBalance.add(contractPositionQty);
-        long responseTime = root.path("time").asLong(Instant.now().toEpochMilli());
+        return new AssetOverview(Instant.ofEpochMilli(responseTime), totalEquity, baseBalance, quoteBalance);
+    }
+
+    static AccountAssetSnapshot combineReserve(
+            AccountAssetSnapshot trading, AssetOverview before, AssetOverview after, Instant now
+    ) {
+        if (before.baseBalance().compareTo(after.baseBalance()) != 0
+                || before.quoteBalance().compareTo(after.quoteBalance()) != 0) {
+            throw new IllegalStateException("Reserve balances changed while sampling the main account");
+        }
+        if (before.timestamp().isBefore(now.minusSeconds(30)) || after.timestamp().isAfter(now.plusSeconds(5))
+                || trading.timestamp().isBefore(before.timestamp()) || trading.timestamp().isAfter(after.timestamp())) {
+            throw new IllegalStateException("Main and reserve asset snapshots are stale or out of sequence");
+        }
         return new AccountAssetSnapshot(
-                Instant.ofEpochMilli(responseTime),
-                normalizedAccountType,
-                normalizedBaseCoin,
-                normalizedQuoteCoin,
-                baseBalance,
-                quoteBalance,
-                contractPositionQty,
-                netBaseQty,
-                totalEquity
+                trading.timestamp(), trading.accountType(), trading.baseCoin(), trading.quoteCoin(),
+                trading.baseWalletBalance().add(after.baseBalance()), trading.quoteWalletBalance().add(after.quoteBalance()),
+                trading.contractPositionQty(), trading.netBaseQty().add(after.baseBalance()),
+                trading.totalEquityUsdt().add(after.totalEquity())
         );
     }
+
+    record AssetOverview(Instant timestamp, BigDecimal totalEquity, BigDecimal baseBalance, BigDecimal quoteBalance) { }
 
     private AccountAssetSnapshot walletBalanceSnapshot(
             String normalizedAccountType,
@@ -197,20 +248,37 @@ public class BybitSdkAccountGateway implements BybitAccountGateway {
         return snapshot;
     }
 
-    private BigDecimal coinDetailBalance(JsonNode coinDetails, String coinName) {
+    BigDecimal accountCoinBalance(JsonNode account, String coinName) {
+        Optional<BigDecimal> directBalance = coinDetailBalance(account.path("coinDetail"), coinName);
+        if (directBalance.isPresent()) {
+            return directBalance.get();
+        }
+        BigDecimal categoryBalance = BigDecimal.ZERO;
+        JsonNode categories = account.path("categories");
+        if (categories.isArray()) {
+            for (JsonNode category : categories) {
+                categoryBalance = categoryBalance.add(
+                        coinDetailBalance(category.path("coinDetail"), coinName).orElse(BigDecimal.ZERO)
+                );
+            }
+        }
+        return categoryBalance;
+    }
+
+    private Optional<BigDecimal> coinDetailBalance(JsonNode coinDetails, String coinName) {
         if (!coinDetails.isArray()) {
-            return BigDecimal.ZERO;
+            return Optional.empty();
         }
         for (JsonNode coin : coinDetails) {
             if (coinName.equalsIgnoreCase(coin.path("coin").asText(""))) {
-                return decimal(firstNonBlank(
+                return Optional.of(decimal(firstNonBlank(
                         coin.path("equity").asText(""),
                         coin.path("walletBalance").asText(""),
                         "0"
-                ));
+                )));
             }
         }
-        return BigDecimal.ZERO;
+        return Optional.empty();
     }
 
     private BigDecimal contractPositionQty(ProductCategory category, String symbol) {
@@ -252,10 +320,13 @@ public class BybitSdkAccountGateway implements BybitAccountGateway {
         return ProductCategory.LINEAR;
     }
 
-    private JsonNode signedAssetOverview(String coins) {
+    private JsonNode signedAssetOverview(String coins, String memberId) {
         try {
             Map<String, String> params = new LinkedHashMap<>();
             params.put("coin", coins);
+            if (!memberId.isEmpty()) {
+                params.put("memberId", memberId);
+            }
             String queryString = queryString(params);
             BybitSdkConfig config = clientFactory.config();
             String timestamp = String.valueOf(System.currentTimeMillis());

@@ -1,0 +1,5 @@
+numpy>=1.26
+pandas>=2.2
+requests>=2.31
+numba>=0.63
+matplotlib>=3.8

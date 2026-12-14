@@ -29,7 +29,7 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
     private final int emaLength4h;
     private final int bollLength4h;
     private final BigDecimal bollStdDevMultiplier;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     public BybitSdkMarketDataGateway(
             BybitSdkClientFactory clientFactory,
@@ -55,7 +55,7 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
                 .symbol(symbol)
                 .limit(1)
                 .build();
-        JsonNode root = objectMapper.valueToTree(marketClient.getInstrumentsInfo(request));
+        JsonNode root = OBJECT_MAPPER.valueToTree(marketClient.getInstrumentsInfo(request));
         JsonNode instruments = root.path("result").path("list");
         if (!instruments.isArray() || instruments.isEmpty()) {
             throw new IllegalStateException("No instrument info returned for symbol " + symbol);
@@ -66,7 +66,41 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
     @Override
     public MarketSnapshot latestSnapshot(String symbol) {
         BybitApiMarketRestClient marketClient = clientFactory.createMarketRestClient();
-        JsonNode tickerRoot = objectMapper.valueToTree(marketClient.getMarketTickers(
+        MarketQuote quote = readQuote(marketClient, category, symbol);
+        int requiredCandles = Math.max(emaLength4h, bollLength4h) + 20;
+        List<Candle> candles = clientFactory.klineCache().load(category, symbol, 240, requiredCandles,
+                () -> loadFourHourCandles(marketClient, symbol, requiredCandles));
+        return indicatorCalculator.calculate(symbol, candles, emaLength4h, bollLength4h, bollStdDevMultiplier)
+                .map(indicators -> new MarketSnapshot(symbol, quote.timestamp(), quote.lastPrice(), quote.markPrice(), indicators))
+                .orElseThrow(() -> new IllegalStateException("Insufficient 4H candles to calculate indicators for " + symbol));
+    }
+
+    @Override
+    public MarketQuote latestQuote(String symbol) {
+        return latestQuote(clientFactory, category, symbol);
+    }
+
+    public List<Candle> recentCandles(String symbol, int intervalMinutes, int limit) {
+        MarketInterval interval = switch (intervalMinutes) {
+            case 1 -> MarketInterval.ONE_MINUTE;
+            case 15 -> MarketInterval.FIFTEEN_MINUTES;
+            case 240 -> MarketInterval.FOUR_HOURLY;
+            default -> throw new IllegalArgumentException("Unsupported candle interval: " + intervalMinutes);
+        };
+        return clientFactory.klineCache().load(category, symbol, intervalMinutes, limit, () -> {
+            BybitApiMarketRestClient marketClient = clientFactory.createMarketRestClient();
+            return interval == MarketInterval.FOUR_HOURLY
+                    ? loadFourHourCandles(marketClient, symbol, limit)
+                    : loadCandles(marketClient, symbol, interval, limit, intervalMinutes * 60_000L);
+        });
+    }
+
+    public static MarketQuote latestQuote(BybitSdkClientFactory factory, ProductCategory category, String symbol) {
+        return readQuote(factory.createMarketRestClient(), category, symbol);
+    }
+
+    private static MarketQuote readQuote(BybitApiMarketRestClient marketClient, ProductCategory category, String symbol) {
+        JsonNode tickerRoot = OBJECT_MAPPER.valueToTree(marketClient.getMarketTickers(
                 MarketDataRequest.builder()
                         .category(BybitSdkMapper.toCategory(category))
                         .symbol(symbol)
@@ -83,28 +117,34 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
                 ? BybitSdkMapper.decimal(ticker.path("markPrice").asText())
                 : lastPrice;
         long responseTime = tickerRoot.path("time").asLong(Instant.now().toEpochMilli());
-        List<Candle> candles = loadFourHourCandles(marketClient, symbol);
-        return indicatorCalculator.calculate(symbol, candles, emaLength4h, bollLength4h, bollStdDevMultiplier)
-                .map(indicators -> new MarketSnapshot(symbol, Instant.ofEpochMilli(responseTime), lastPrice, markPrice, indicators))
-                .orElseThrow(() -> new IllegalStateException("Insufficient 4H candles to calculate indicators for " + symbol));
+        return new MarketQuote(Instant.ofEpochMilli(responseTime), lastPrice, markPrice);
     }
 
     public BybitSdkClientFactory clientFactory() {
         return clientFactory;
     }
 
-    private List<Candle> loadFourHourCandles(BybitApiMarketRestClient marketClient, String symbol) {
-        int requiredFourHourCandles = Math.max(emaLength4h, bollLength4h) + 20;
+    private List<Candle> loadFourHourCandles(BybitApiMarketRestClient marketClient, String symbol,
+                                            int requiredFourHourCandles) {
         RuntimeException fourHourFailure = null;
         try {
             List<Candle> fourHourCandles = loadCandles(marketClient, symbol, MarketInterval.FOUR_HOURLY, requiredFourHourCandles, FOUR_HOUR_MILLIS);
             if (!fourHourCandles.isEmpty()) {
                 return fourHourCandles;
             }
+        } catch (BybitRateLimitException e) {
+            throw e;
         } catch (RuntimeException e) {
             fourHourFailure = e;
         }
-        List<Candle> hourlyCandles = loadCandles(marketClient, symbol, MarketInterval.HOURLY, requiredFourHourCandles * 4, ONE_HOUR_MILLIS);
+        List<Candle> hourlyCandles;
+        try {
+            hourlyCandles = loadCandles(marketClient, symbol, MarketInterval.HOURLY,
+                    requiredFourHourCandles * 4, ONE_HOUR_MILLIS);
+        } catch (RuntimeException e) {
+            if (fourHourFailure != null) e.addSuppressed(fourHourFailure);
+            throw e;
+        }
         List<Candle> aggregated = aggregateFourHourCandles(symbol, hourlyCandles);
         if (aggregated.isEmpty()) {
             IllegalStateException exception = new IllegalStateException("No kline data returned for symbol " + symbol + " on 4H or 1H intervals");
@@ -123,7 +163,7 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
             int limit,
             long intervalMillis
     ) {
-        JsonNode klineRoot = objectMapper.valueToTree(marketClient.getMarketLinesData(
+        JsonNode klineRoot = OBJECT_MAPPER.valueToTree(marketClient.getMarketLinesData(
                 MarketDataRequest.builder()
                         .category(BybitSdkMapper.toCategory(category))
                         .symbol(symbol)
@@ -131,6 +171,10 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
                         .limit(limit)
                         .build()
         ));
+        if ("10006".equals(klineRoot.path("retCode").asText())) {
+            throw new BybitRateLimitException("Bybit K-line rate limited for " + symbol
+                    + " interval=" + interval.getIntervalId() + " response=" + klineRoot);
+        }
         JsonNode klineList = klineRoot.path("result").path("list");
         if (!klineList.isArray()) {
             throw new IllegalStateException("No kline data returned for symbol " + symbol
@@ -155,12 +199,18 @@ public class BybitSdkMarketDataGateway implements BybitMarketDataGateway {
         List<Candle> aggregated = new ArrayList<>();
         for (Map.Entry<Long, List<Candle>> entry : grouped.entrySet()) {
             List<Candle> group = entry.getValue();
-            if (group.size() < 4) {
+            if (group.size() != 4) {
                 continue;
             }
             group.sort(Comparator.comparing(Candle::openTime));
             Candle first = group.get(0);
             Candle last = group.get(group.size() - 1);
+            if (!first.openTime().equals(Instant.ofEpochMilli(entry.getKey()))
+                    || !group.get(1).openTime().equals(first.closeTime())
+                    || !group.get(2).openTime().equals(group.get(1).closeTime())
+                    || !last.openTime().equals(group.get(2).closeTime())) {
+                continue;
+            }
             BigDecimal high = group.stream()
                     .map(Candle::high)
                     .max(Comparator.naturalOrder())
